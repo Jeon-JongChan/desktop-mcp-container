@@ -99,6 +99,10 @@
             <label for="tunnel-hostname" data-i18n="conn.hostLabel">고정 도메인 (선택 · 표시용)</label>
             <input id="tunnel-hostname" type="text" class="field mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="conn.hostPlaceholder" placeholder="mcp.example.com">
           </div>
+          <div class="tunnel-opts">
+            <label class="opt-check"><input type="checkbox" id="pref-keep-awake" checked><span data-i18n="conn.keepAwake">터널 실행 중 PC 자동 절전 방지</span></label>
+            <label class="opt-check"><input type="checkbox" id="pref-auto-start"><span data-i18n="conn.autoStart">앱 시작 시 Quick Tunnel 자동 시작</span></label>
+          </div>
           <div class="card-actions">
             <button type="button" class="btn primary" id="tunnel-start" disabled data-i18n="conn.startTunnel">원격 터널 시작</button>
             <button type="button" class="btn danger" id="tunnel-stop" disabled data-i18n="conn.stopTunnel">터널 중지</button>
@@ -149,6 +153,18 @@
       <p id="folder-error" class="inline-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" id="cancel-folder" class="btn secondary" data-i18n="dlg.cancel">취소</button><button type="submit" id="save-folder" class="btn primary" data-i18n="dlg.save">저장 및 적용</button></div>
     </form>
+  </dialog>
+
+  <dialog id="trash-dialog" aria-labelledby="trash-title">
+    <p class="eyebrow">SOFT DELETE · .MCP-TRASH</p>
+    <h2 id="trash-title" data-i18n="trash.title">휴지통 관리</h2>
+    <p class="subtle" id="trash-subtitle" data-i18n="trash.subtitle">AI가 workspace_trash로 격리한 파일을 복구하거나 비울 수 있습니다.</p>
+    <p id="trash-error" class="inline-error" role="alert" hidden></p>
+    <ul id="trash-list" class="trash-list"></ul>
+    <div class="dialog-actions">
+      <button type="button" id="trash-empty" class="btn danger" data-i18n="trash.emptyBtn">휴지통 비우기</button>
+      <button type="button" id="trash-close" class="btn secondary" data-i18n="trash.close">닫기</button>
+    </div>
   </dialog>
 </body>
 </html>

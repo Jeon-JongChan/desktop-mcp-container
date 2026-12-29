@@ -284,5 +284,18 @@
   "btn.toggleToRo": "点击切换为只读",
   "btn.toggleToRw": "点击启用为读写",
   "msg.toggledRo": "已将文件夹权限切换为只读。",
-  "msg.toggledRw": "已将文件夹权限启用为读写。"
+  "msg.toggledRw": "已将文件夹权限启用为读写。",
+  "btn.trash": "回收站",
+  "conn.keepAwake": "隧道运行时防止电脑自动休眠",
+  "conn.autoStart": "启动时自动开启 Quick Tunnel",
+  "log.mcpPatch": "局部修改",
+  "log.mcpMkdir": "创建目录",
+  "trash.title": "回收站管理",
+  "trash.subtitle": "恢复或清空 AI 通过 workspace_trash 移入 .mcp-trash 的文件。",
+  "trash.empty": "回收站为空。",
+  "trash.restoreBtn": "恢复",
+  "trash.emptyBtn": "清空回收站",
+  "trash.close": "关闭",
+  "trash.restored": "已恢复文件：{path}",
+  "trash.emptied": "已清空 {n} 个回收站文件。"
 }

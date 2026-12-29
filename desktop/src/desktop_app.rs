@@ -4,10 +4,14 @@
 #[cfg(all(test, feature = "native-ipc-test"))]
 use crate::workspace_manager::Native;
 use crate::language::{self, LanguageSetting, LanguageStatus};
-use crate::remote_tunnel::{TunnelManager, TunnelMode, TunnelStatus};
+use crate::remote_tunnel::{self, TunnelManager, TunnelMode, TunnelPrefs, TunnelStatus};
 use crate::workspace_manager::{Snapshot, WorkspaceManager};
-use std::fs::File;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::UNIX_EPOCH;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -219,6 +223,61 @@ async fn stop_session<R: Runtime>(app: AppHandle<R>) -> Result<Snapshot> {
     })
     .await
 }
+/// `.mcp-trash` 폴더 내 개별 항목 메타데이터입니다.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashItem {
+    pub name: String,
+    pub size: u64,
+    pub modified: u64,
+    pub original_hint: String,
+}
+
+/// 스냅샷의 승인된 폴더 목록에서 `workspace_id -> alias` 매핑을 생성합니다.
+fn alias_map(snap: &Snapshot) -> HashMap<String, String> {
+    snap.applied
+        .iter()
+        .map(|r| (r.id.clone(), r.alias.clone()))
+        .collect()
+}
+
+/// 등록된 폴더 ID로 실제 로컬 워크스페이스 루트 경로를 안전하게 조회합니다.
+fn find_workspace_path(c: &Context, id: &str) -> Result<PathBuf> {
+    let snap = c.controller.get_status()?;
+    snap.folders
+        .iter()
+        .chain(snap.applied.iter())
+        .find(|r| r.id == id)
+        .map(|r| PathBuf::from(&r.path))
+        .ok_or_else(|| "등록된 폴더를 찾을 수 없습니다.".to_owned())
+}
+
+/// `.mcp-trash` 파일명(`<secs>-<seq>-<orig__path>`)에서 복구용 상대 경로 힌트를 추출합니다.
+fn parse_trash_restore_path(name: &str) -> Result<PathBuf> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+    {
+        return Err("잘못된 휴지통 파일명입니다.".into());
+    }
+    let mut parts = name.splitn(3, '-');
+    let _secs = parts.next();
+    let _seq = parts.next();
+    let encoded = parts.next().unwrap_or(name);
+    let rel = encoded.replace("__", "/");
+    let p = Path::new(&rel);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || rel.is_empty()
+    {
+        return Err("복구 경로가 안전하지 않습니다.".into());
+    }
+    Ok(p.to_path_buf())
+}
+
 // 현재 원격 터널(Cloudflare Tunnel + HTTP 브리지) 상태를 조회합니다.
 #[tauri::command]
 async fn tunnel_status<R: Runtime>(app: AppHandle<R>) -> Result<TunnelStatus> {
@@ -236,6 +295,7 @@ async fn start_tunnel<R: Runtime>(
         let c = context(&app)?;
         let status = c.controller.get_status()?;
         let access_enabled = status.runtime.enabled && status.applied.iter().any(|r| r.active);
+        c.tunnel.set_aliases(alias_map(&status));
         let sink = c.controller.mcp_event_sink();
         c.tunnel
             .start(access_enabled, mode, named_token, named_hostname, Some(sink))
@@ -246,6 +306,119 @@ async fn start_tunnel<R: Runtime>(
 #[tauri::command]
 async fn stop_tunnel<R: Runtime>(app: AppHandle<R>) -> Result<TunnelStatus> {
     work(move || Ok(context(&app)?.tunnel.stop())).await
+}
+// 저장된 원격 터널 설정(절전 방지·자동 시작·모드·호스트명)을 조회합니다.
+#[tauri::command]
+async fn get_tunnel_prefs() -> Result<TunnelPrefs> {
+    Ok(remote_tunnel::load_prefs())
+}
+// 원격 터널 설정을 저장하고 절전 방지 옵션을 즉시 반영합니다.
+#[tauri::command]
+async fn set_tunnel_prefs<R: Runtime>(
+    app: AppHandle<R>,
+    prefs: TunnelPrefs,
+) -> Result<TunnelPrefs> {
+    work(move || {
+        remote_tunnel::save_prefs(&prefs)?;
+        if let Ok(c) = context(&app) {
+            c.tunnel.set_keep_awake(prefs.keep_awake);
+        }
+        Ok(prefs)
+    })
+    .await
+}
+// 지정한 워크스페이스의 `.mcp-trash` 목록을 조회합니다.
+#[tauri::command]
+async fn list_trash<R: Runtime>(app: AppHandle<R>, id: String) -> Result<Vec<TrashItem>> {
+    work(move || {
+        let c = context(&app)?;
+        let root = find_workspace_path(&c, &id)?;
+        let trash_dir = root.join(".mcp-trash");
+        if !trash_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::new();
+        for entry in fs::read_dir(&trash_dir).map_err(|e| format!("휴지통 조회 실패: {e}"))? {
+            let Ok(entry) = entry else { continue };
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_file() || ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.metadata().ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let original_hint = parse_trash_restore_path(&name)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            items.push(TrashItem {
+                name,
+                size,
+                modified,
+                original_hint,
+            });
+        }
+        items.sort_by(|a, b| b.modified.cmp(&a.modified));
+        Ok(items)
+    })
+    .await
+}
+// `.mcp-trash`의 파일 하나를 원래 상대 경로로 복구합니다(기존 파일이 있으면 덮어쓰지 않음).
+#[tauri::command]
+async fn restore_trash<R: Runtime>(
+    app: AppHandle<R>,
+    id: String,
+    name: String,
+) -> Result<String> {
+    work(move || {
+        let c = context(&app)?;
+        let root = find_workspace_path(&c, &id)?;
+        let rel = parse_trash_restore_path(&name)?;
+        let src = root.join(".mcp-trash").join(&name);
+        let meta = fs::symlink_metadata(&src).map_err(|e| format!("휴지통 파일 없음: {e}"))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err("일반 파일만 복구할 수 있습니다.".into());
+        }
+        let dst = root.join(&rel);
+        if dst.exists() {
+            return Err(format!(
+                "대상 경로에 이미 파일이 존재합니다: {}",
+                rel.to_string_lossy().replace('\\', "/")
+            ));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("복구 폴더 생성 실패: {e}"))?;
+        }
+        fs::rename(&src, &dst).map_err(|e| format!("복구 실패: {e}"))?;
+        Ok(rel.to_string_lossy().replace('\\', "/"))
+    })
+    .await
+}
+// 지정한 워크스페이스의 `.mcp-trash` 내 일반 파일을 모두 삭제하고 삭제된 파일 수를 반환합니다.
+#[tauri::command]
+async fn empty_trash<R: Runtime>(app: AppHandle<R>, id: String) -> Result<usize> {
+    work(move || {
+        let c = context(&app)?;
+        let root = find_workspace_path(&c, &id)?;
+        let trash_dir = root.join(".mcp-trash");
+        if !trash_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for entry in fs::read_dir(&trash_dir).map_err(|e| format!("휴지통 비우기 실패: {e}"))? {
+            let Ok(entry) = entry else { continue };
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_file() && !ft.is_symlink() && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    })
+    .await
 }
 // 현재 활성 언어 및 시스템 감지 언어 정보를 조회합니다.
 #[tauri::command]
@@ -373,6 +546,11 @@ fn commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         tunnel_status,
         start_tunnel,
         stop_tunnel,
+        get_tunnel_prefs,
+        set_tunnel_prefs,
+        list_trash,
+        restore_trash,
+        empty_trash,
         get_locale,
         set_locale
     ]);
@@ -382,13 +560,15 @@ fn commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         // path, revision, Docker flag, or extra key was ever accepted.
         let allowed: Option<&[&str]> = match invoke.message.command() {
             "manager_state" | "pick_folders" | "discard_draft" | "stop_session"
-            | "tunnel_status" | "stop_tunnel" | "get_locale" => Some(&[]),
+            | "tunnel_status" | "stop_tunnel" | "get_tunnel_prefs" | "get_locale" => Some(&[]),
             "edit_folder" => Some(&["id", "alias", "label", "mode"]),
-            "toggle_folder" => Some(&["id", "active"]),
-            "remove_folder" => Some(&["id"]),
+            "toggle_folder" => Some(&["id", "mode", "active"]),
+            "remove_folder" | "list_trash" | "empty_trash" => Some(&["id"]),
+            "restore_trash" => Some(&["id", "name"]),
             "apply_profile" => Some(&["draftVersion"]),
             "start_session" => Some(&["revision"]),
             "start_tunnel" => Some(&["mode", "namedToken", "namedHostname"]),
+            "set_tunnel_prefs" => Some(&["prefs"]),
             "set_locale" => Some(&["locale"]),
             _ => None,
         };
@@ -438,6 +618,31 @@ pub fn run() {
                         tray_notified: AtomicBool::new(false),
                     });
                     setup_tray(app)?;
+                    // 사용자가 Quick Tunnel 자동 시작을 켜둔 경우, 활성 폴더가 있으면 백그라운드에서 즉시 연결 허용 및 터널 시작
+                    let prefs = remote_tunnel::load_prefs();
+                    if prefs.auto_start && prefs.mode == TunnelMode::Quick {
+                        let handle = app.handle().clone();
+                        std::thread::spawn(move || {
+                            if let Ok(c) = context(&handle) {
+                                if let Ok(st) = c.controller.get_status() {
+                                    if !st.dirty && st.applied.iter().any(|r| r.active) {
+                                        let _ = c.controller.enable_access(st.revision);
+                                        if let Ok(armed) = c.controller.get_status() {
+                                            c.tunnel.set_aliases(alias_map(&armed));
+                                            let sink = c.controller.mcp_event_sink();
+                                            let _ = c.tunnel.start(
+                                                armed.runtime.enabled,
+                                                TunnelMode::Quick,
+                                                None,
+                                                None,
+                                                Some(sink),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
                 Err(reason) => {
                     let handle = app.handle().clone();

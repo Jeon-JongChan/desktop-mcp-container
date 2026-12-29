@@ -206,3 +206,13 @@ dialog label small { color: var(--muted); font-weight: 450 }
 .log-cat.mcp-ok { background: #e6f4ea; color: #137333; }
 .log-cat.mcp-err { background: #fce8e6; color: #c5221f; }
 .log-detail { color: #516884; font-size: 12px; font-family: var(--mono); overflow-wrap: anywhere; }
+
+.tunnel-opts { display: flex; flex-direction: column; gap: 6px; margin: 12px 0 4px; }
+.opt-check { display: inline-flex !important; align-items: center; gap: 8px; margin: 0 !important; font-size: 13px; font-weight: 500 !important; color: #2d4059; cursor: pointer; }
+.opt-check input { width: 15px; height: 15px; accent-color: var(--blue); margin: 0; }
+.trash-list { list-style: none; padding: 0; margin: 14px 0 0; max-height: 40vh; overflow-y: auto; border-block: 1px solid var(--line-soft); }
+.trash-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 2px; }
+.trash-row + .trash-row { border-top: 1px solid var(--line-soft); }
+.trash-meta { min-width: 0; }
+.trash-meta strong { display: block; font-size: 13px; font-family: var(--mono); overflow-wrap: anywhere; }
+.trash-meta small { color: var(--muted); font-size: 11px; }

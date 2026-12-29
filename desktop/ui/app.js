@@ -50,6 +50,8 @@
     disconnect: "log.mcpDisconnect",
     auth_denied: "log.mcpAuthDenied",
     write: "log.mcpWrite",
+    patch: "log.mcpPatch",
+    mkdir: "log.mcpMkdir",
     move: "log.mcpMove",
     trash: "log.mcpTrash",
     download: "log.mcpDownload",
@@ -188,6 +190,7 @@
         if (d) {
           const actions = el("div", null, "row-actions");
           actions.append(
+            rowButton(t("btn.trash"), f.id, "trash", !editOk, visible(f.alias) + " " + t("btn.trash")),
             rowButton(t("btn.edit"), f.id, "edit", !editOk, visible(f.alias) + " " + t("btn.edit")),
             rowButton(t("btn.remove"), f.id, "remove", !editOk, visible(f.alias) + " " + t("btn.remove")),
           );
@@ -410,7 +413,8 @@
     const btn = e.target instanceof Element ? e.target.closest("button[data-action]") : null;
     if (!btn || !available() || s.draftWarning) return;
     const id = btn.dataset.rowId;
-    if (btn.dataset.action === "edit") openEdit(id);
+    if (btn.dataset.action === "trash") void openTrash(id);
+    else if (btn.dataset.action === "edit") openEdit(id);
     else if (btn.dataset.action === "toggle") {
       const nextMode = btn.dataset.nextMode || "rw";
       const nextActive = btn.dataset.nextActive === "true";
@@ -533,6 +537,103 @@
     });
   });
 
+  let trashFolderId = null;
+  async function loadTrashList() {
+    const native = bridge();
+    if (!native || !trashFolderId) return;
+    inline("trash-error", "");
+    try {
+      const items = await native.invoke("list_trash", { id: trashFolderId });
+      const frag = document.createDocumentFragment();
+      if (!items.length) {
+        frag.append(el("li", t("trash.empty"), "empty"));
+        $("trash-empty").disabled = true;
+      } else {
+        $("trash-empty").disabled = false;
+        for (const it of items) {
+          const li = el("li", null, "trash-row");
+          const meta = el("div", null, "trash-meta");
+          meta.append(
+            el("strong", visible(it.originalHint)),
+            el("small", `${it.size} B · ${timeLabel(it.modified)}`),
+          );
+          const btn = el("button", t("trash.restoreBtn"), "btn small secondary");
+          btn.type = "button";
+          btn.dataset.trashName = it.name;
+          li.append(meta, btn);
+          frag.append(li);
+        }
+      }
+      $("trash-list").replaceChildren(frag);
+    } catch (e) {
+      inline("trash-error", errorMessage(e));
+    }
+  }
+  async function openTrash(id) {
+    trashFolderId = id;
+    const dlg = $("trash-dialog");
+    if (!dlg.open) dlg.showModal();
+    await loadTrashList();
+  }
+  $("trash-close").addEventListener("click", () => { $("trash-dialog").close(); });
+  $("trash-list").addEventListener("click", async (e) => {
+    const btn = e.target instanceof Element ? e.target.closest("button[data-trash-name]") : null;
+    const native = bridge();
+    if (!btn || !native || !trashFolderId) return;
+    try {
+      const restored = await native.invoke("restore_trash", { id: trashFolderId, name: btn.dataset.trashName });
+      message(t("trash.restored", { path: restored }), "success");
+      await loadTrashList();
+    } catch (err) {
+      inline("trash-error", errorMessage(err));
+    }
+  });
+  $("trash-empty").addEventListener("click", async () => {
+    const native = bridge();
+    if (!native || !trashFolderId) return;
+    try {
+      const count = await native.invoke("empty_trash", { id: trashFolderId });
+      message(t("trash.emptied", { n: count }), "success");
+      await loadTrashList();
+    } catch (err) {
+      inline("trash-error", errorMessage(err));
+    }
+  });
+
+  // 원격 터널 설정(절전 방지·자동 시작·모드·호스트명) 로드 및 저장
+  async function loadTunnelPrefs() {
+    const native = bridge();
+    if (!native) return;
+    try {
+      const p = await native.invoke("get_tunnel_prefs", {});
+      if (p) {
+        $("pref-keep-awake").checked = p.keepAwake !== false;
+        $("pref-auto-start").checked = !!p.autoStart;
+        if (p.mode === "quick" || p.mode === "named") $("tunnel-mode").value = p.mode;
+        if (typeof p.namedHostname === "string") $("tunnel-hostname").value = p.namedHostname;
+        renderTunnel();
+      }
+    } catch {}
+  }
+  async function saveTunnelPrefs() {
+    const native = bridge();
+    if (!native) return;
+    try {
+      await native.invoke("set_tunnel_prefs", {
+        prefs: {
+          autoStart: $("pref-auto-start").checked,
+          keepAwake: $("pref-keep-awake").checked,
+          mode: $("tunnel-mode").value === "named" ? "named" : "quick",
+          namedHostname: $("tunnel-hostname").value.trim(),
+        },
+      });
+    } catch {}
+  }
+  $("pref-keep-awake").addEventListener("change", () => { void saveTunnelPrefs(); });
+  $("pref-auto-start").addEventListener("change", () => { void saveTunnelPrefs(); });
+  $("tunnel-hostname").addEventListener("change", () => { void saveTunnelPrefs(); });
+  $("tunnel-mode").addEventListener("change", () => { renderTunnel(); void saveTunnelPrefs(); });
+
   // 언어 선택 드롭다운과 네이티브 백엔드(트레이·에러·다이얼로그·번역 사전)를 동기화합니다.
   async function syncLocaleWithBackend(pref) {
     const native = bridge();
@@ -561,6 +662,6 @@
   void syncLocaleWithBackend(I18n.getPref()).then(() => {
     rowsKey = null; mountsKey = null; logsKey = null;
     render();
-    if (bridge()) void readState();
+    if (bridge()) { void loadTunnelPrefs(); void readState(); }
   });
 })();

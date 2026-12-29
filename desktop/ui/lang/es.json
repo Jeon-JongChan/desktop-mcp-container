@@ -284,5 +284,18 @@
   "btn.toggleToRo": "Clic para cambiar a Solo lectura",
   "btn.toggleToRw": "Clic para activar como Lectura/Escritura",
   "msg.toggledRo": "Permiso de carpeta cambiado a Solo lectura.",
-  "msg.toggledRw": "Permiso de carpeta activado como Lectura/Escritura."
+  "msg.toggledRw": "Permiso de carpeta activado como Lectura/Escritura.",
+  "btn.trash": "Papelera",
+  "conn.keepAwake": "Evitar suspensión del PC mientras el túnel está activo",
+  "conn.autoStart": "Iniciar Quick Tunnel automáticamente al abrir",
+  "log.mcpPatch": "Parche de archivo",
+  "log.mcpMkdir": "Crear carpeta",
+  "trash.title": "Gestión de papelera",
+  "trash.subtitle": "Restaura o vacía los archivos movidos a .mcp-trash por la IA.",
+  "trash.empty": "La papelera está vacía.",
+  "trash.restoreBtn": "Restaurar",
+  "trash.emptyBtn": "Vaciar papelera",
+  "trash.close": "Cerrar",
+  "trash.restored": "Archivo restaurado: {path}",
+  "trash.emptied": "Se eliminaron {n} archivo(s) de la papelera."
 }

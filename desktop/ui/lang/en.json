@@ -284,5 +284,18 @@
   "btn.toggleToRo": "Click to switch to Read-only",
   "btn.toggleToRw": "Click to enable as Read/Write",
   "msg.toggledRo": "Switched folder permission to Read-only.",
-  "msg.toggledRw": "Enabled folder permission as Read/Write."
+  "msg.toggledRw": "Enabled folder permission as Read/Write.",
+  "btn.trash": "Trash",
+  "conn.keepAwake": "Keep PC awake while tunnel is active",
+  "conn.autoStart": "Auto-start Quick Tunnel on launch",
+  "log.mcpPatch": "File patch",
+  "log.mcpMkdir": "Create directory",
+  "trash.title": "Trash Manager",
+  "trash.subtitle": "Restore or permanently clear files moved to .mcp-trash by AI.",
+  "trash.empty": "Trash is empty.",
+  "trash.restoreBtn": "Restore",
+  "trash.emptyBtn": "Empty Trash",
+  "trash.close": "Close",
+  "trash.restored": "Restored file: {path}",
+  "trash.emptied": "Removed {n} file(s) from trash."
 }

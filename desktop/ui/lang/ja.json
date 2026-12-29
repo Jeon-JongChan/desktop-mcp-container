@@ -284,5 +284,18 @@
   "btn.toggleToRo": "クリックで読み取り専用に切替",
   "btn.toggleToRw": "クリックで読み書き有効化",
   "msg.toggledRo": "フォルダ権限を読み取り専用に切り替えました。",
-  "msg.toggledRw": "フォルダ権限を読み書きで有効化しました。"
+  "msg.toggledRw": "フォルダ権限を読み書きで有効化しました。",
+  "btn.trash": "ゴミ箱",
+  "conn.keepAwake": "トンネル実行中は PC のスリープを防止",
+  "conn.autoStart": "起動時に Quick Tunnel を自動開始",
+  "log.mcpPatch": "部分編集",
+  "log.mcpMkdir": "フォルダ作成",
+  "trash.title": "ゴミ箱管理",
+  "trash.subtitle": "AI が .mcp-trash に移動したファイルを復元または空にできます。",
+  "trash.empty": "ゴミ箱は空です。",
+  "trash.restoreBtn": "復元",
+  "trash.emptyBtn": "ゴミ箱を空にする",
+  "trash.close": "閉じる",
+  "trash.restored": "ファイルを復元しました: {path}",
+  "trash.emptied": "ゴミ箱のファイル {n} 件を削除しました。"
 }

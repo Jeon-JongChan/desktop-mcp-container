@@ -142,10 +142,12 @@ enum Tool {
     Archive,
     Read,
     Write,
+    Patch,
+    Mkdir,
     Move,
     Trash,
 }
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 11] = [
     Tool::Catalog,
     Tool::List,
     Tool::Tree,
@@ -153,6 +155,8 @@ const TOOLS: [Tool; 9] = [
     Tool::Archive,
     Tool::Read,
     Tool::Write,
+    Tool::Patch,
+    Tool::Mkdir,
     Tool::Move,
     Tool::Trash,
 ];
@@ -168,6 +172,8 @@ impl Tool {
             Self::Archive => "workspace_archive",
             Self::Read => "workspace_read",
             Self::Write => "workspace_write",
+            Self::Patch => "workspace_patch",
+            Self::Mkdir => "workspace_mkdir",
             Self::Move => "workspace_move",
             Self::Trash => "workspace_trash",
         }
@@ -177,14 +183,17 @@ impl Tool {
     fn enabled(self, access: Access<'_>) -> bool {
         match self {
             Self::Catalog => access.profile(),
-            Self::Write | Self::Move | Self::Trash => access.writable(),
+            Self::Write | Self::Patch | Self::Mkdir | Self::Move | Self::Trash => access.writable(),
             _ => true,
         }
     }
 
     /// 쓰기/변경 계열 도구인지 여부를 반환합니다.
     fn is_mutating(self) -> bool {
-        matches!(self, Self::Write | Self::Move | Self::Trash)
+        matches!(
+            self,
+            Self::Write | Self::Patch | Self::Mkdir | Self::Move | Self::Trash
+        )
     }
 
     /// `tools/list` 응답용 JSON Schema 도구 정의를 생성합니다.
@@ -218,14 +227,27 @@ impl Tool {
                 json!({"path":path, "delivery":{"type":"string","enum":["inline","url"],"default":"inline","description":"'inline' returns base64 .tar.gz; 'url' returns a one-time HTTPS download URL when connected via remote tunnel."}}),
                 vec![]),
             Self::Read => (
-                "Read a regular UTF-8 text file of up to 65,536 bytes.",
-                json!({"path":path}), vec!["path"]),
+                "Read a regular UTF-8 text file (up to 64 KiB full read, or up to 2 MiB when using 1-indexed start_line/end_line).",
+                json!({"path":path,
+                       "start_line":{"type":"integer","minimum":1,"description":"Optional 1-indexed start line (inclusive)."},
+                       "end_line":{"type":"integer","minimum":1,"description":"Optional 1-indexed end line (inclusive)."}}),
+                vec!["path"]),
             Self::Write => (
-                "Create a new UTF-8 text file or replace an existing one. No directories are created. Across all workspaces, one session allows 64 successful mutations and 1 MiB of total submitted content.",
+                "Create a new UTF-8 text file or replace an existing one. Across all workspaces, one session allows 64 successful mutations and 1 MiB of total submitted content.",
                 json!({"path":path,
                        "content":{"type":"string","maxLength":MAX_TEXT_BYTES,"description":"At most 65,536 UTF-8 bytes; no NUL characters."},
                        "mode":{"type":"string","enum":["create","replace"],"description":"create requires a new name; replace requires an existing regular file."}}),
                 vec!["path","content","mode"]),
+            Self::Patch => (
+                "Partially edit an existing UTF-8 file (up to 2 MiB) by replacing one exact occurrence of old_text with new_text.",
+                json!({"path":path,
+                       "old_text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Exact snippet to replace (must occur exactly once)."},
+                       "new_text":{"type":"string","maxLength":MAX_TEXT_BYTES,"description":"Replacement text."}}),
+                vec!["path","old_text","new_text"]),
+            Self::Mkdir => (
+                "Create a new subdirectory (including missing parent directories) inside an RW workspace.",
+                json!({"path":path}),
+                vec!["path"]),
             Self::Move => (
                 "Move or rename an existing regular file within the same workspace without overwriting an existing destination. Destination parent directory must already exist.",
                 json!({"from":path.clone(), "to":path}),
@@ -265,6 +287,10 @@ impl Tool {
         let keys: &[&str] = match (self, access.profile()) {
             (Self::Write, true) => &["workspace_id", "path", "content", "mode"],
             (Self::Write, false) => &["path", "content", "mode"],
+            (Self::Patch, true) => &["workspace_id", "path", "old_text", "new_text"],
+            (Self::Patch, false) => &["path", "old_text", "new_text"],
+            (Self::Read, true) => &["workspace_id", "path", "start_line", "end_line"],
+            (Self::Read, false) => &["path", "start_line", "end_line"],
             (Self::Move, true) => &["workspace_id", "from", "to"],
             (Self::Move, false) => &["from", "to"],
             (Self::Tree, true) => &["workspace_id", "path", "max_depth"],
@@ -364,7 +390,48 @@ impl Tool {
                 }))
                 .map_err(|_| "Could not encode archive payload.".to_string())
             }
-            Self::Read => fs.read(path),
+            Self::Read => {
+                let start_line = args
+                    .get("start_line")
+                    .map(|v| {
+                        v.as_u64()
+                            .filter(|&n| n >= 1 && n <= usize::MAX as u64)
+                            .map(|n| n as usize)
+                            .ok_or_else(|| "'start_line' must be a positive integer.".to_string())
+                    })
+                    .transpose()?;
+                let end_line = args
+                    .get("end_line")
+                    .map(|v| {
+                        v.as_u64()
+                            .filter(|&n| n >= 1 && n <= usize::MAX as u64)
+                            .map(|n| n as usize)
+                            .ok_or_else(|| "'end_line' must be a positive integer.".to_string())
+                    })
+                    .transpose()?;
+                fs.read_range(path, start_line, end_line)
+            }
+            Self::Patch => {
+                let old_text = text_arg(args, "old_text")?;
+                let new_text = text_arg(args, "new_text")?;
+                if limits.writes >= MAX_SESSION_WRITES
+                    || new_text.len() > MAX_SESSION_WRITE_BYTES - limits.written_bytes
+                {
+                    return Err("Session write budget exceeded (64 successful mutations or 1 MiB of submitted UTF-8 content).".into());
+                }
+                let msg = fs.patch(path, old_text, new_text)?;
+                limits.writes += 1;
+                limits.written_bytes += new_text.len();
+                Ok(msg)
+            }
+            Self::Mkdir => {
+                if limits.writes >= MAX_SESSION_WRITES {
+                    return Err("Session write budget exceeded (64 successful mutations).".into());
+                }
+                fs.mkdir(path)?;
+                limits.writes += 1;
+                Ok(format!("Directory created: '{path}'."))
+            }
             Self::Trash => {
                 if limits.writes >= MAX_SESSION_WRITES {
                     return Err("Session write budget exceeded (64 successful mutations).".into());

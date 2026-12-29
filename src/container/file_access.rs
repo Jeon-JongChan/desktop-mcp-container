@@ -30,6 +30,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 const MAX_BYTES: usize = 64 * 1024;
+const MAX_RANGE_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GITIGNORE_BYTES: usize = 32 * 1024;
 const MAX_ENTRIES: usize = 256;
 const MAX_TREE_ENTRIES: usize = 1000;
 const MAX_TREE_DEPTH: usize = 12;
@@ -431,25 +433,81 @@ impl FileAccess {
         Ok(text)
     }
 
+    /// 1-기반 줄 범위(`start_line..=end_line`)를 지정해 최대 2 MiB UTF-8 파일의 필요한 구간만 읽습니다.
+    /// 범위를 지정하지 않으면 기존 `read()`(64 KiB 제한)와 동일하게 동작합니다.
+    pub fn read_range(
+        &self,
+        path: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> Result<String, String> {
+        if start_line.is_none() && end_line.is_none() {
+            return self.read(path);
+        }
+        let start = start_line.unwrap_or(1);
+        if start == 0 {
+            return Err("'start_line' must be >= 1".into());
+        }
+        if let Some(end) = end_line {
+            if end < start {
+                return Err("'end_line' must be >= 'start_line'".into());
+            }
+        }
+        let rel = relative(path, false)?;
+        let pin = scoped(self.root.as_raw_fd(), &rel, PIN)
+            .map_err(|e| context("cannot locate file", e))?;
+        let (text, after) = self.read_pinned_bounded(&pin, MAX_RANGE_FILE_BYTES)?;
+        if !named(self.root.as_raw_fd(), &rel, &after)? {
+            return Err("file changed while reading".into());
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        if start > total {
+            return Ok(format!("(file has {total} lines; requested start_line {start})"));
+        }
+        let end = end_line.unwrap_or(total).min(total);
+        let mut out = String::new();
+        for (idx, line) in lines[start - 1..end].iter().enumerate() {
+            let chunk = format!("{}: {}\n", start + idx, line);
+            if out.len() + chunk.len() > MAX_BYTES {
+                out.push_str(&format!(
+                    "... (truncated at {MAX_BYTES} bytes; total {total} lines)\n"
+                ));
+                break;
+            }
+            out.push_str(&chunk);
+        }
+        Ok(out)
+    }
+
     fn read_pinned(&self, pin: &File) -> Result<(String, Metadata), String> {
+        self.read_pinned_bounded(pin, MAX_BYTES)
+    }
+
+    /// 지정된 최대 바이트(`limit`) 이내의 UTF-8 일반 파일을 race-safe하게 읽습니다.
+    fn read_pinned_bounded(
+        &self,
+        pin: &File,
+        limit: usize,
+    ) -> Result<(String, Metadata), String> {
         let m = metadata(pin)?;
         regular(&m)?;
-        if m.len() > MAX_BYTES as u64 {
-            return Err("file exceeds 65536-byte limit".into());
+        if m.len() > limit as u64 {
+            return Err(format!("file exceeds {limit}-byte limit"));
         }
         let file = reopen(&self.proc_fds, pin, libc::O_RDONLY)?;
         let before = metadata(&file)?;
         regular(&before)?;
-        if before.len() > MAX_BYTES as u64 {
-            return Err("file exceeds 65536-byte limit".into());
+        if before.len() > limit as u64 {
+            return Err(format!("file exceeds {limit}-byte limit"));
         }
         let mut bytes = Vec::new();
         (&file)
-            .take((MAX_BYTES + 1) as u64)
+            .take((limit + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| context("cannot read file", e))?;
-        if bytes.len() > MAX_BYTES {
-            return Err("file exceeds 65536-byte limit".into());
+        if bytes.len() > limit {
+            return Err(format!("file exceeds {limit}-byte limit"));
         }
         let after = metadata(&file)?;
         regular(&after)?;
@@ -464,12 +522,89 @@ impl FileAccess {
     }
 
     pub fn write(&self, path: &str, content: &str, replace: bool) -> Result<(), String> {
+        self.write_bounded(path, content, replace, MAX_BYTES)
+    }
+
+    /// 기존 UTF-8 파일(최대 2 MiB)에서 정확히 1회 일치하는 `old_text`를 `new_text`로 부분 치환합니다.
+    /// 내부 커밋은 `write_bounded`의 원자적 스테이징·교체 경로를 그대로 재사용합니다.
+    pub fn patch(&self, path: &str, old_text: &str, new_text: &str) -> Result<String, String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        if old_text.is_empty() {
+            return Err("'old_text' must not be empty".into());
+        }
+        if old_text.len() > MAX_BYTES || new_text.len() > MAX_BYTES {
+            return Err(format!("patch text exceeds {MAX_BYTES}-byte limit"));
+        }
+        if old_text.contains('\0') || new_text.contains('\0') {
+            return Err("text content must not contain NUL".into());
+        }
+        let rel = relative(path, false)?;
+        let pin = scoped(self.root.as_raw_fd(), &rel, PIN)
+            .map_err(|e| context("cannot locate target file", e))?;
+        let (original, _) = self.read_pinned_bounded(&pin, MAX_RANGE_FILE_BYTES)?;
+        let count = original.matches(old_text).count();
+        if count == 0 {
+            return Err("old_text not found in file".into());
+        }
+        if count > 1 {
+            return Err(format!(
+                "old_text matched {count} times; provide more surrounding context so it matches once"
+            ));
+        }
+        let updated = original.replacen(old_text, new_text, 1);
+        if updated.len() > MAX_RANGE_FILE_BYTES {
+            return Err(format!(
+                "patched file exceeds {MAX_RANGE_FILE_BYTES}-byte limit"
+            ));
+        }
+        self.write_bounded(path, &updated, true, MAX_RANGE_FILE_BYTES)?;
+        Ok(format!(
+            "File patched ({} -> {} bytes).",
+            original.len(),
+            updated.len()
+        ))
+    }
+
+    /// 워크스페이스 내부에 새 하위 디렉터리(중간 경로 포함)를 `openat2(SCOPED)` 경계 안에서 생성합니다.
+    pub fn mkdir(&self, path: &str) -> Result<(), String> {
         if !self.writable {
             return Err("workspace is read-only".into());
         }
         relative(path, false)?;
-        if content.len() > MAX_BYTES {
-            return Err("content exceeds 65536-byte limit".into());
+        let mut current = scoped(self.root.as_raw_fd(), c".", PIN_DIR)
+            .map_err(|e| context("cannot pin workspace root", e))?;
+        for part in path.split('/') {
+            let c_part = CString::new(part).expect("validated path");
+            // SAFETY: current는 고정된 디렉터리 fd이며 c_part는 검증된 단일 컴포넌트입니다.
+            let rc = unsafe { libc::mkdirat(current.as_raw_fd(), c_part.as_ptr(), 0o700) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(context("cannot create directory", err));
+                }
+            }
+            // 생성 직후 심볼릭 링크/일반 파일이 아닌 실제 디렉터리인지 SCOPED+PIN_DIR로 재고정합니다.
+            current = scoped(current.as_raw_fd(), &c_part, PIN_DIR)
+                .map_err(|e| context("cannot verify created directory", e))?;
+        }
+        Ok(())
+    }
+
+    fn write_bounded(
+        &self,
+        path: &str,
+        content: &str,
+        replace: bool,
+        max_bytes: usize,
+    ) -> Result<(), String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        relative(path, false)?;
+        if content.len() > max_bytes {
+            return Err(format!("content exceeds {max_bytes}-byte limit"));
         }
         if content.as_bytes().contains(&0) {
             return Err("text content must not contain NUL".into());
@@ -488,7 +623,7 @@ impl FileAccess {
                 replaceable(&metadata(&pin)?)?;
                 // Refuse to destroy a binary, an oversized file, or a file we
                 // cannot read to verify it is ordinary bounded UTF-8 text.
-                let (_, m) = self.read_pinned(&pin)?;
+                let (_, m) = self.read_pinned_bounded(&pin, max_bytes)?;
                 // Check kernel write permissions to the exact target. Never
                 // truncate it, including in the event another hardlink exists.
                 let permission = reopen(&self.proc_fds, &pin, libc::O_WRONLY)?;
@@ -848,7 +983,7 @@ impl FileAccess {
     }
 
     /// 워크스페이스(또는 하위 경로)의 재귀적 파일·폴더 트리를 크기와 함께 반환합니다.
-    /// 대용량 빌드/캐시 폴더(`.git`, `node_modules`, `target`, `.tools` 등)는 기본 생략합니다.
+    /// 대용량 빌드/캐시 폴더와 루트 `.gitignore` 규칙에 해당하는 항목은 기본 생략합니다.
     pub fn tree(&self, path: &str, max_depth: usize) -> Result<String, String> {
         let rel = relative(path, true)?;
         let depth_limit = max_depth.clamp(1, MAX_TREE_DEPTH);
@@ -858,9 +993,18 @@ impl FileAccess {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
         .map_err(|e| context("cannot open directory for tree", e))?;
+        let ignore = self.load_gitignore();
         let mut lines = Vec::new();
         let mut truncated = false;
-        self.walk_tree(&root_dir, "", 0, depth_limit, &mut lines, &mut truncated)?;
+        self.walk_tree(
+            &root_dir,
+            "",
+            0,
+            depth_limit,
+            &ignore,
+            &mut lines,
+            &mut truncated,
+        )?;
         if truncated {
             lines.push(format!("... (truncated at {MAX_TREE_ENTRIES} entries)"));
         }
@@ -868,12 +1012,14 @@ impl FileAccess {
     }
 
     /// `openat2(SCOPED)` 기반으로 디렉터리를 안전하게 재귀 순회하며 트리 항목을 수집합니다.
+    #[allow(clippy::too_many_arguments)]
     fn walk_tree(
         &self,
         dir: &File,
         prefix: &str,
         depth: usize,
         max_depth: usize,
+        ignore: &GitIgnore,
         lines: &mut Vec<String>,
         truncated: &mut bool,
     ) -> Result<(), String> {
@@ -895,7 +1041,7 @@ impl FileAccess {
                 format!("{prefix}/{name}")
             };
             if m.is_dir() {
-                if is_default_ignored_dir(&name) {
+                if is_default_ignored_dir(&name) || ignore.is_ignored(&rel_entry, &name, true) {
                     lines.push(format!("{rel_entry}/ (skipped)"));
                     continue;
                 }
@@ -906,10 +1052,21 @@ impl FileAccess {
                         &c_name,
                         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
                     ) {
-                        self.walk_tree(&sub, &rel_entry, depth + 1, max_depth, lines, truncated)?;
+                        self.walk_tree(
+                            &sub,
+                            &rel_entry,
+                            depth + 1,
+                            max_depth,
+                            ignore,
+                            lines,
+                            truncated,
+                        )?;
                     }
                 }
             } else if regular(&m).is_ok() {
+                if ignore.is_ignored(&rel_entry, &name, false) {
+                    continue;
+                }
                 lines.push(format!("{rel_entry} ({} B)", m.len()));
             }
         }
@@ -928,6 +1085,7 @@ impl FileAccess {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
         .map_err(|e| context("cannot open directory for search", e))?;
+        let ignore = self.load_gitignore();
         let needle = query.to_ascii_lowercase();
         let mut matches = Vec::new();
         let mut scanned_files = 0usize;
@@ -937,6 +1095,7 @@ impl FileAccess {
             "",
             0,
             &needle,
+            &ignore,
             &mut matches,
             &mut scanned_files,
             &mut truncated,
@@ -961,6 +1120,7 @@ impl FileAccess {
         prefix: &str,
         depth: usize,
         needle_lower: &str,
+        ignore: &GitIgnore,
         matches: &mut Vec<String>,
         scanned_files: &mut usize,
         truncated: &mut bool,
@@ -986,7 +1146,7 @@ impl FileAccess {
                 format!("{prefix}/{name}")
             };
             if m.is_dir() {
-                if is_default_ignored_dir(&name) {
+                if is_default_ignored_dir(&name) || ignore.is_ignored(&rel_entry, &name, true) {
                     continue;
                 }
                 if let Ok(sub) = scoped(
@@ -999,12 +1159,16 @@ impl FileAccess {
                         &rel_entry,
                         depth + 1,
                         needle_lower,
+                        ignore,
                         matches,
                         scanned_files,
                         truncated,
                     )?;
                 }
             } else if regular(&m).is_ok() && m.len() <= MAX_BYTES as u64 {
+                if ignore.is_ignored(&rel_entry, &name, false) {
+                    continue;
+                }
                 *scanned_files += 1;
                 if let Ok((text, _)) = self.read_pinned(&item) {
                     for (idx, line) in text.lines().enumerate() {
@@ -1033,10 +1197,19 @@ impl FileAccess {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
         .map_err(|e| context("cannot open directory for archive", e))?;
+        let ignore = self.load_gitignore();
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut file_count = 0usize;
         let mut total_raw = 0usize;
-        self.walk_archive(&root_dir, "", 0, &mut encoder, &mut file_count, &mut total_raw)?;
+        self.walk_archive(
+            &root_dir,
+            "",
+            0,
+            &ignore,
+            &mut encoder,
+            &mut file_count,
+            &mut total_raw,
+        )?;
         // POSIX tar 종료 블록(512바이트 0패딩 2개)을 기록합니다.
         encoder
             .write_all(&[0u8; 1024])
@@ -1054,11 +1227,13 @@ impl FileAccess {
     }
 
     /// 압축 대상 일반 파일을 `openat2(SCOPED)`로 안전하게 순회하며 tar 엔트리를 기록합니다.
+    #[allow(clippy::too_many_arguments)]
     fn walk_archive(
         &self,
         dir: &File,
         prefix: &str,
         depth: usize,
+        ignore: &GitIgnore,
         out: &mut impl Write,
         file_count: &mut usize,
         total_raw: &mut usize,
@@ -1080,7 +1255,7 @@ impl FileAccess {
                 format!("{prefix}/{name}")
             };
             if m.is_dir() {
-                if is_default_ignored_dir(&name) {
+                if is_default_ignored_dir(&name) || ignore.is_ignored(&rel_entry, &name, true) {
                     continue;
                 }
                 if let Ok(sub) = scoped(
@@ -1088,9 +1263,20 @@ impl FileAccess {
                     &c_name,
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
                 ) {
-                    self.walk_archive(&sub, &rel_entry, depth + 1, out, file_count, total_raw)?;
+                    self.walk_archive(
+                        &sub,
+                        &rel_entry,
+                        depth + 1,
+                        ignore,
+                        out,
+                        file_count,
+                        total_raw,
+                    )?;
                 }
             } else if regular(&m).is_ok() {
+                if ignore.is_ignored(&rel_entry, &name, false) {
+                    continue;
+                }
                 let len = m.len() as usize;
                 if *file_count >= MAX_ARCHIVE_FILES || *total_raw + len > MAX_ARCHIVE_RAW_BYTES {
                     return Err(format!(
@@ -1113,6 +1299,104 @@ impl FileAccess {
         }
         Ok(())
     }
+
+    /// 워크스페이스 루트의 `.gitignore`를 읽어 필터 규칙을 구성합니다(없거나 읽기 실패 시 빈 규칙).
+    /// shortcut: 루트 `.gitignore`만 지원하며 하위 폴더별 `.gitignore`가 필요할 때 확장합니다.
+    fn load_gitignore(&self) -> GitIgnore {
+        let Ok(pin) = scoped(self.root.as_raw_fd(), c".gitignore", PIN) else {
+            return GitIgnore::default();
+        };
+        match self.read_pinned_bounded(&pin, MAX_GITIGNORE_BYTES) {
+            Ok((text, _)) => GitIgnore::parse(&text),
+            Err(_) => GitIgnore::default(),
+        }
+    }
+}
+
+/// 루트 `.gitignore`의 주요 패턴(주석·부정·디렉터리 전용·루트 고정·`*` 와일드카드)을 평가합니다.
+#[derive(Default)]
+struct GitIgnore {
+    rules: Vec<GitIgnoreRule>,
+}
+struct GitIgnoreRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    pattern: String,
+}
+impl GitIgnore {
+    fn parse(text: &str) -> Self {
+        let mut rules = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = match line.strip_prefix('!') {
+                Some(r) => (true, r),
+                None => (false, line),
+            };
+            let (dir_only, rest) = match rest.strip_suffix('/') {
+                Some(r) => (true, r),
+                None => (false, rest),
+            };
+            let (anchored, rest) = match rest.strip_prefix('/') {
+                Some(r) => (true, r),
+                None => (rest.contains('/'), rest),
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            rules.push(GitIgnoreRule {
+                negated,
+                dir_only,
+                anchored,
+                pattern: rest.to_owned(),
+            });
+        }
+        Self { rules }
+    }
+
+    fn is_ignored(&self, rel_path: &str, name: &str, is_dir: bool) -> bool {
+        let mut ignored = false;
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let target = if rule.anchored { rel_path } else { name };
+            if glob_match(&rule.pattern, target) {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+/// `*` 및 `?` 와일드카드를 지원하는 경량 글롭 매처입니다.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// 트리·검색·압축 시 기본적으로 건너뛸 대용량 빌드/캐시/버전관리 디렉터리인지 판별합니다.
@@ -1576,9 +1860,9 @@ mod tests {
             r"\root\x",
             r"folder\name",
             "name:stream",
-            ".env",
-            ".git/config",
-            "a/.secret",
+            ".mcp-trash",
+            ".mcp-trash/x",
+            ".workspace-mcp-stage-0000",
             "p/",
             "a//b",
             "bad\0n",
@@ -1602,7 +1886,8 @@ mod tests {
         }
         assert!(relative(&"a".repeat(MAX_NAME + 1), false).is_err());
         assert!(relative(&"x/".repeat(MAX_PATH), false).is_err());
-        assert_eq!(op.list(".").unwrap(), ["public"]);
+        assert_eq!(op.list(".").unwrap(), [".env", ".git", "public"]);
+        assert_eq!(op.read(".env").unwrap(), "private");
     }
 
     #[test]
@@ -1777,5 +2062,47 @@ mod tests {
         .unwrap();
         let result = scoped(system.as_raw_fd(), c"proc", PIN_DIR).unwrap_err();
         assert_eq!(result.raw_os_error(), Some(libc::EXDEV));
+    }
+
+    /// mkdir, patch, read_range, move_file, trash, tree(.gitignore), search, archive_tar_gz 동작을 검증합니다.
+    #[test]
+    fn patch_read_range_mkdir_move_trash_tree_search_archive_and_gitignore() {
+        let t = Temp::new();
+        let op = t.ops(true);
+        op.write(".gitignore", "*.log\nignored_dir/\n", false).unwrap();
+        op.mkdir("src/sub").unwrap();
+        op.mkdir("ignored_dir").unwrap();
+        op.write("src/sub/app.rs", "line1\nfn target() {}\nline3\n", false).unwrap();
+        op.write("debug.log", "secret log\n", false).unwrap();
+        op.write("ignored_dir/skip.txt", "skip me\n", false).unwrap();
+
+        // read_range & patch
+        let slice = op.read_range("src/sub/app.rs", Some(2), Some(2)).unwrap();
+        assert!(slice.contains("2: fn target() {}"));
+        op.patch("src/sub/app.rs", "fn target() {}", "fn updated() {}").unwrap();
+        assert!(op.read("src/sub/app.rs").unwrap().contains("fn updated() {}"));
+        assert!(op.patch("src/sub/app.rs", "nonexistent", "x").is_err());
+
+        // tree & search (.gitignore 존중 확인)
+        let tree = op.tree("", 6).unwrap();
+        assert!(tree.contains("src/sub/app.rs"));
+        assert!(!tree.contains("debug.log"));
+        assert!(tree.contains("ignored_dir/ (skipped)"));
+        let found = op.search("updated", "").unwrap();
+        assert!(found.contains("src/sub/app.rs:2:"));
+        assert!(op.search("secret log", "").unwrap().contains("No matches"));
+
+        // archive_tar_gz
+        let (gz, files, _) = op.archive_tar_gz("").unwrap();
+        assert_eq!(files, 2); // .gitignore + src/sub/app.rs
+        assert!(!gz.is_empty());
+
+        // move_file & trash
+        op.move_file("src/sub/app.rs", "src/moved.rs").unwrap();
+        assert!(op.read("src/sub/app.rs").is_err());
+        assert!(op.read("src/moved.rs").unwrap().contains("fn updated() {}"));
+        let trashed = op.trash("src/moved.rs").unwrap();
+        assert!(trashed.starts_with(".mcp-trash/"));
+        assert!(t.root.join(&trashed).is_file());
     }
 }

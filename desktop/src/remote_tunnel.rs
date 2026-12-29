@@ -11,7 +11,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,8 +24,90 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_WORKERS: usize = 8;
 const DOWNLOAD_TTL_SECS: u64 = 60;
 const MAX_PENDING_DOWNLOADS: usize = 4;
+
+/// 디스크에 저장되는 비비밀 원격 터널 사용자 설정입니다(`named_token`은 절대 저장하지 않습니다).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelPrefs {
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_keep_awake")]
+    pub keep_awake: bool,
+    #[serde(default = "default_tunnel_mode")]
+    pub mode: TunnelMode,
+    #[serde(default)]
+    pub named_hostname: String,
+}
+
+fn default_keep_awake() -> bool {
+    true
+}
+fn default_tunnel_mode() -> TunnelMode {
+    TunnelMode::Quick
+}
+
+impl Default for TunnelPrefs {
+    fn default() -> Self {
+        Self {
+            auto_start: false,
+            keep_awake: true,
+            mode: TunnelMode::Quick,
+            named_hostname: String::new(),
+        }
+    }
+}
+
+/// 저장된 터널 사용자 설정(`tunnel_prefs.json`)을 읽습니다(없으면 기본값 반환).
+pub fn load_prefs() -> TunnelPrefs {
+    let Ok(dir) = profile::storage_dir() else {
+        return TunnelPrefs::default();
+    };
+    let path = dir.join("tunnel_prefs.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<TunnelPrefs>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 터널 사용자 설정을 비공개 저장소에 원자적으로 저장합니다.
+pub fn save_prefs(prefs: &TunnelPrefs) -> Result<(), String> {
+    let dir = profile::storage_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot prepare storage dir: {e}"))?;
+    let mut clean = prefs.clone();
+    clean.named_hostname = sanitize_log_text(&clean.named_hostname, 255);
+    let data = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!("tunnel_prefs-{}.tmp", profile::new_id()?));
+    fs::write(&tmp, data).map_err(|e| format!("cannot write tunnel prefs: {e}"))?;
+    let dst = dir.join("tunnel_prefs.json");
+    let _ = fs::remove_file(&dst);
+    fs::rename(&tmp, &dst).map_err(|e| format!("cannot save tunnel prefs: {e}"))
+}
+
+/// Windows에서 원격 터널 실행 중 PC 자동 절전을 방지하거나 해제합니다.
+#[cfg(windows)]
+fn apply_keep_awake(enable: bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    let flags = if enable {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: Win32 SetThreadExecutionState는 단순 스레드 전원 상태 플래그 설정 호출입니다.
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_keep_awake(_enable: bool) {}
 
 /// 60초 만료·1회용 파일 다운로드 항목을 메모리에 임시 보관합니다.
 struct PendingDownload {
@@ -169,6 +251,8 @@ pub type McpEventSink = Arc<dyn Fn(&str, String, bool) + Send + Sync>;
 pub struct TunnelManager {
     status: Arc<Mutex<TunnelStatus>>,
     running: Mutex<Option<RunningTunnel>>,
+    aliases: Arc<Mutex<HashMap<String, String>>>,
+    keep_awake: AtomicBool,
 }
 
 impl Default for TunnelManager {
@@ -180,10 +264,27 @@ impl Default for TunnelManager {
 impl TunnelManager {
     // 중지 상태의 새 터널 컨트롤러를 생성합니다.
     pub fn new() -> Self {
+        let prefs = load_prefs();
         Self {
             status: Arc::new(Mutex::new(TunnelStatus::stopped(language::text("tun.stopped")))),
             running: Mutex::new(None),
+            aliases: Arc::new(Mutex::new(HashMap::new())),
+            keep_awake: AtomicBool::new(prefs.keep_awake),
         }
+    }
+
+    /// MCP 활동 로그에 표시할 `workspace_id -> alias` 매핑을 최신화합니다.
+    pub fn set_aliases(&self, map: HashMap<String, String>) {
+        if let Ok(mut guard) = self.aliases.lock() {
+            *guard = map;
+        }
+    }
+
+    /// 터널 실행 중 절전 방지 여부를 갱신하고 실행 중이면 즉시 반영합니다.
+    pub fn set_keep_awake(&self, enable: bool) {
+        self.keep_awake.store(enable, Ordering::Release);
+        let is_running = self.running.lock().ok().is_some_and(|g| g.is_some());
+        apply_keep_awake(enable && is_running);
     }
 
     // 현재 원격 터널 상태 스냅샷을 반환합니다.
@@ -249,6 +350,7 @@ impl TunnelManager {
             let session = Arc::clone(&session);
             let status_ref = Arc::clone(&self.status);
             let downloads = Arc::clone(&downloads);
+            let aliases = Arc::clone(&self.aliases);
             let token = bearer_token.clone();
             let launcher = launcher.clone();
             let on_mcp_event = on_mcp_event.clone();
@@ -261,6 +363,7 @@ impl TunnelManager {
                     session,
                     status_ref,
                     downloads,
+                    aliases,
                     on_mcp_event,
                 );
             })
@@ -331,6 +434,9 @@ impl TunnelManager {
         }
         // 첫 원격 요청 시 콜드 스타트 지연을 없애기 위해 컨테이너 세션을 즉시 프리워밍합니다.
         self.prewarm_session();
+        if self.keep_awake.load(Ordering::Acquire) {
+            apply_keep_awake(true);
+        }
 
         Ok(self.status())
     }
@@ -378,6 +484,7 @@ impl TunnelManager {
 
     // 실행 중인 Cloudflare Tunnel, HTTP 브리지, 내부 stdio 세션을 모두 중지합니다.
     pub fn stop(&self) -> TunnelStatus {
+        apply_keep_awake(false);
         let taken = self.running.lock().ok().and_then(|mut g| g.take());
         if let Some(mut rt) = taken {
             rt.shutdown.store(true, Ordering::Release);
@@ -600,6 +707,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 // 127.0.0.1 로컬 MCP Streamable HTTP 서버 루프를 실행합니다.
+// 연결마다 상한(MAX_HTTP_WORKERS) 내 워커 스레드를 띄워 /download·/health가 /mcp에 막히지 않게 합니다.
 #[allow(clippy::too_many_arguments)]
 fn run_http_loop(
     listener: TcpListener,
@@ -609,24 +717,48 @@ fn run_http_loop(
     session: Arc<Mutex<Option<StdioSession>>>,
     status: Arc<Mutex<TunnelStatus>>,
     downloads: DownloadStore,
+    aliases: Arc<Mutex<HashMap<String, String>>>,
     on_mcp_event: Option<McpEventSink>,
 ) {
+    let active_workers = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let Ok(stream) = incoming else { continue };
+        let Ok(mut stream) = incoming else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-        handle_http_connection(
-            stream,
-            &expected_token,
-            &launcher,
-            &session,
-            &status,
-            &downloads,
-            on_mcp_event.as_ref(),
-        );
+        if active_workers.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_WORKERS {
+            active_workers.fetch_sub(1, Ordering::Release);
+            let _ = write_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"error":"too many concurrent connections"}"#,
+            );
+            continue;
+        }
+        let expected_token = expected_token.clone();
+        let launcher = launcher.clone();
+        let session = Arc::clone(&session);
+        let status = Arc::clone(&status);
+        let downloads = Arc::clone(&downloads);
+        let aliases = Arc::clone(&aliases);
+        let on_mcp_event = on_mcp_event.clone();
+        let workers = Arc::clone(&active_workers);
+        thread::spawn(move || {
+            handle_http_connection(
+                stream,
+                &expected_token,
+                &launcher,
+                &session,
+                &status,
+                &downloads,
+                &aliases,
+                on_mcp_event.as_ref(),
+            );
+            workers.fetch_sub(1, Ordering::Release);
+        });
     }
 }
 
@@ -781,10 +913,11 @@ fn sanitize_log_text(raw: &str, max_chars: usize) -> String {
     cleaned.trim().to_owned()
 }
 
-/// MCP JSON-RPC 요청/응답을 검사해 접속(`initialize`), 변경 작업(`write`/`move`/`trash`),
+/// MCP JSON-RPC 요청/응답을 검사해 접속(`initialize`), 변경 작업(`write`/`patch`/`mkdir`/`move`/`trash`),
 /// 또는 실패·거부된 호출만 선별하여 활동 이력으로 기록합니다(단순 조회 성공은 제외).
 fn record_selective_mcp_event(
     sink: Option<&McpEventSink>,
+    aliases: &Arc<Mutex<HashMap<String, String>>>,
     req: &serde_json::Value,
     reply_raw: Option<&str>,
 ) {
@@ -844,14 +977,29 @@ fn record_selective_mcp_event(
                 .pointer("/params/name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let is_mutating = matches!(tool, "workspace_write" | "workspace_move" | "workspace_trash");
-            // 단순 조회(list/read/catalog)는 성공 시 기록하지 않고, 변경 작업과 실패 호출만 기록합니다.
+            let is_mutating = matches!(
+                tool,
+                "workspace_write"
+                    | "workspace_patch"
+                    | "workspace_mkdir"
+                    | "workspace_move"
+                    | "workspace_trash"
+            );
+            // 단순 조회(list/read/catalog/tree/search)는 성공 시 기록하지 않고, 변경 작업과 실패 호출만 기록합니다.
             if !is_mutating && ok {
                 return;
             }
             let args = req.pointer("/params/arguments");
+            let ws_prefix = args
+                .and_then(|a| a.get("workspace_id"))
+                .and_then(|v| v.as_str())
+                .and_then(|id| aliases.lock().ok().and_then(|m| m.get(id).cloned()))
+                .map(|alias| format!("[{alias}] "))
+                .unwrap_or_default();
             let kind = match tool {
                 "workspace_write" => "write",
+                "workspace_patch" => "patch",
+                "workspace_mkdir" => "mkdir",
                 "workspace_move" => "move",
                 "workspace_trash" => "trash",
                 _ => "error",
@@ -864,7 +1012,7 @@ fn record_selective_mcp_event(
                         .and_then(|v| v.as_str())
                         .map(|s| sanitize_log_text(s, 80))
                         .unwrap_or_default();
-                    format!("{tool} ({mode}): {path}")
+                    format!("{ws_prefix}{tool} ({mode}): {path}")
                 }
                 "workspace_move" => {
                     let from = args
@@ -877,7 +1025,7 @@ fn record_selective_mcp_event(
                         .and_then(|v| v.as_str())
                         .map(|s| sanitize_log_text(s, 60))
                         .unwrap_or_default();
-                    format!("{tool}: {from} -> {to}")
+                    format!("{ws_prefix}{tool}: {from} -> {to}")
                 }
                 _ => {
                     let path = args
@@ -886,9 +1034,9 @@ fn record_selective_mcp_event(
                         .map(|s| sanitize_log_text(s, 80))
                         .unwrap_or_default();
                     if path.is_empty() {
-                        tool.to_owned()
+                        format!("{ws_prefix}{tool}")
                     } else {
-                        format!("{tool}: {path}")
+                        format!("{ws_prefix}{tool}: {path}")
                     }
                 }
             };
@@ -910,6 +1058,7 @@ fn record_selective_mcp_event(
 }
 
 // 단일 HTTP/1.1 요청을 파싱하고 Bearer 인증 후 MCP JSON-RPC 또는 1회용 다운로드를 처리합니다.
+#[allow(clippy::too_many_arguments)]
 fn handle_http_connection(
     mut stream: TcpStream,
     expected_token: &str,
@@ -917,6 +1066,7 @@ fn handle_http_connection(
     session: &Arc<Mutex<Option<StdioSession>>>,
     status: &Arc<Mutex<TunnelStatus>>,
     downloads: &DownloadStore,
+    aliases: &Arc<Mutex<HashMap<String, String>>>,
     on_mcp_event: Option<&McpEventSink>,
 ) {
     let Ok((method, path, auth_header, body)) = read_http_request(&mut stream) else {
@@ -1056,11 +1206,11 @@ fn handle_http_connection(
     match result {
         Ok(Some(reply)) => {
             let final_reply = maybe_rewrite_archive_as_url(&json_val, reply, status, downloads);
-            record_selective_mcp_event(on_mcp_event, &json_val, Some(&final_reply));
+            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&final_reply));
             let _ = write_http_response(&mut stream, "200 OK", "application/json", &final_reply);
         }
         Ok(None) => {
-            record_selective_mcp_event(on_mcp_event, &json_val, None);
+            record_selective_mcp_event(on_mcp_event, aliases, &json_val, None);
             let _ = write_http_response(&mut stream, "202 Accepted", "text/plain", "");
         }
         Err(err) => {

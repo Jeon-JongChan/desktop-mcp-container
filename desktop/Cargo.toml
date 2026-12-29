@@ -1,0 +1,37 @@
+[package]
+name = "desktop-workspace-mcp"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.90"
+publish = false
+description = "Native local desktop manager for Desktop-Workspace-mcp"
+default-run = "desktop-workspace-mcp"
+
+[features]
+default = ["desktop-app", "custom-protocol"]
+desktop-app = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-build"]
+custom-protocol = ["desktop-app", "tauri/custom-protocol"]
+# The mock runtime is available only to explicitly selected tests, not installers.
+native-ipc-test = ["desktop-app", "tauri/test"]
+
+[dependencies]
+workspace-mcp = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[[bin]]
+name = "desktop-workspace-mcp"
+path = "src/main.rs"
+required-features = ["desktop-app"]
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,1781 @@
+//! Linux filesystem boundary for a *private, operator-selected* workspace.
+//!
+//! User paths are never host paths. All lookups start from an open directory
+//! descriptor, prohibit symlinks/magic links, and cannot cross a mount point.
+//! Files are inspected with O_PATH before a trusted procfs fd reference reopens
+//! the same regular inode for I/O. There is no fallback for path confinement.
+//!
+//! A host administrator, a filesystem that conceals links/identity, or a second
+//! untrusted writer with control of this tree is outside the boundary. There is
+//! no Linux atomic “rename only if this exact inode is still here” operation.
+//! Keep host processes from moving directories, mounting, or linking/swapping
+//! entries during use. Creates request mode 0600. Replace preserves observed
+//! ordinary rwx bits and requires unchanged uid/gid and no visible xattrs/ACL;
+//! host-only ACLs cannot be inspected by a Linux guest. Use a dedicated folder
+//! with uniform inherited host permissions. Published replacements use atomic
+//! rename, not crash-durable transactions. On shares without rename flags,
+//! replace rechecks the existing target then uses plain relative rename (not
+//! an atomic existence check against a simultaneous host unlink). Create uses
+//! an exclusive hardlink publish or, if unsupported, a fresh O_EXCL file; the
+//! last method can briefly expose partial new bytes. A killed writer can leave
+//! a hidden staging file. An OS permission denial never enables a fallback.
+
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Write};
+use std::mem::{size_of, MaybeUninit};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
+
+const MAX_BYTES: usize = 64 * 1024;
+const MAX_ENTRIES: usize = 256;
+const MAX_TREE_ENTRIES: usize = 1000;
+const MAX_TREE_DEPTH: usize = 12;
+const MAX_SEARCH_MATCHES: usize = 100;
+const MAX_SEARCH_FILES: usize = 800;
+const MAX_ARCHIVE_FILES: usize = 500;
+const MAX_ARCHIVE_RAW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ARCHIVE_GZ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PATH: usize = 4095;
+const MAX_NAME: usize = 255;
+const NO_XDEV: u64 = 0x01;
+const NO_MAGICLINKS: u64 = 0x02;
+const NO_SYMLINKS: u64 = 0x04;
+const BENEATH: u64 = 0x08;
+const SCOPED: u64 = BENEATH | NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS;
+const PIN: libc::c_int = libc::O_PATH | libc::O_NOFOLLOW;
+const PIN_DIR: libc::c_int = PIN | libc::O_DIRECTORY;
+const PROC_SUPER_MAGIC: libc::c_long = 0x9fa0;
+const V9FS_MAGIC: libc::c_long = 0x0102_1997;
+
+pub struct FileAccess {
+    root: File,
+    proc_fds: File,
+    writable: bool,
+}
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+fn context(op: &str, error: io::Error) -> String {
+    format!("{op}: {error}")
+}
+
+fn open2(dir: RawFd, path: &CStr, flags: libc::c_int, mode: u64, resolve: u64) -> io::Result<File> {
+    let how = OpenHow {
+        flags: (flags | libc::O_CLOEXEC) as u64,
+        mode,
+        resolve,
+    };
+    // SAFETY: both pointers are live for this call; open_how is Linux's v0 ABI.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir,
+            path.as_ptr(),
+            &how,
+            size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: a successful openat2 returned a new, owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+    }
+}
+
+fn scoped(dir: RawFd, path: &CStr, flags: libc::c_int) -> io::Result<File> {
+    open2(dir, path, flags, 0, SCOPED)
+}
+
+fn metadata(file: &File) -> Result<Metadata, String> {
+    file.metadata()
+        .map_err(|e| context("cannot inspect entry", e))
+}
+
+fn identity(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+    identity(a, b)
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn regular(m: &Metadata) -> Result<(), String> {
+    if !m.is_file() {
+        return Err("not an ordinary file (links and special files are not allowed)".into());
+    }
+    if m.nlink() != 1 {
+        return Err("hard-linked or unlinked files are not allowed".into());
+    }
+    Ok(())
+}
+
+fn replaceable(m: &Metadata) -> Result<(), String> {
+    regular(m)?;
+    if m.mode() & 0o7000 != 0 {
+        return Err("refusing to replace a special-mode file".into());
+    }
+    if m.mode() & 0o222 == 0 {
+        return Err("refusing to replace a read-only file".into());
+    }
+    Ok(())
+}
+
+// A rename creates a new inode, so silently dropping or widening a file's
+// visible ACL, security label or other xattr would be surprising. Linux guests
+// cannot see every host-native ACL; unsupported xattrs mean exactly that, not
+// a guarantee that no macOS/NTFS metadata exists.
+fn simple_attributes(file: &File) -> Result<(), String> {
+    // Size query only: no extended-attribute values are read.
+    let acl = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if acl >= 0 {
+        return Err("cannot safely replace a file with an extended access ACL".into());
+    }
+    let e = io::Error::last_os_error();
+    if !matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+        return Err(context("cannot verify file ACL", e));
+    }
+    let attrs = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+    if attrs > 0 {
+        return Err("cannot safely replace a file with extended attributes".into());
+    }
+    if attrs < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EOPNOTSUPP) {
+            return Err(context("cannot verify file attributes", e));
+        }
+    }
+    Ok(())
+}
+
+// 지정한 파일 디스크립터가 WSL2 9p(drvfs) 파일시스템 위에 있는지 판별합니다.
+fn is_v9fs(file: &File) -> bool {
+    let mut stat = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs는 성공 시 stat을 초기화합니다.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    unsafe { stat.assume_init() }.f_type as libc::c_long == V9FS_MAGIC
+}
+
+// Windows Docker Desktop WSL2의 9p(drvfs) 마운트에서 호스트 기존 파일은
+// 기본 가상 소유자(0:0)로 보이고 컨테이너 프로세스(65532:65532)가 생성한
+// 스테이징 파일은 프로세스 소유자로 표시되므로, 9p 마운트의 해당 조건에 한해
+// 소유자 불일치를 허용합니다. 일반 Linux 파일시스템의 소유자 보호는 유지합니다.
+fn is_drvfs_default_owner(stage: &File, stage_meta: &Metadata, source: &Metadata) -> bool {
+    if source.uid() != 0 || source.gid() != 0 {
+        return false;
+    }
+    // SAFETY: geteuid/getegid는 부작용 없는 단순 조회 시스템 콜입니다.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    stage_meta.uid() == euid && stage_meta.gid() == egid && is_v9fs(stage)
+}
+
+// 스테이징 파일의 소유자·권한·확장 속성을 원본 파일 기준으로 검증·보존합니다.
+fn preserve_access(stage: &File, source: &Metadata) -> Result<(), String> {
+    let m = metadata(stage)?;
+    if (m.uid() != source.uid() || m.gid() != source.gid())
+        && !is_drvfs_default_owner(stage, &m, source)
+    {
+        return Err("cannot safely preserve the original owner/group".into());
+    }
+    simple_attributes(stage)?;
+    let wanted = source.mode() & 0o777;
+    if m.mode() & 0o7777 != wanted {
+        // SAFETY: operate only on our freshly created, pinned staging fd.
+        let rc = unsafe { libc::fchmod(stage.as_raw_fd(), wanted as libc::mode_t) };
+        let error = if rc != 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        if metadata(stage)?.mode() & 0o7777 != wanted {
+            return Err(error
+                .map(|e| context("cannot preserve original file mode", e))
+                .unwrap_or_else(|| "filesystem cannot preserve the original file mode".into()));
+        }
+    }
+    simple_attributes(stage)?;
+    Ok(())
+}
+
+/// 워크스페이스 내부 경로 컴포넌트로 안전한 일반 파일/폴더명인지 검증합니다.
+/// `.agents`, `.tools`, `.gitignore` 등 일반 점(`.`) 경로는 허용하되,
+/// 상위 탐색(`.`/`..`), 내부 임시 스테이징 파일, `.mcp-trash`, Windows 예약어는 차단합니다.
+fn portable_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_NAME
+        || name == "."
+        || name == ".."
+        || name == ".mcp-trash"
+        || name.starts_with(".workspace-mcp-stage-")
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        || name
+            .as_bytes()
+            .windows(2)
+            .any(|p| p[0] == b'~' && p[1].is_ascii_digit())
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    !port.is_some_and(|n| {
+        matches!(
+            n,
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    })
+}
+
+fn relative(path: &str, list_root: bool) -> Result<CString, String> {
+    if list_root && (path.is_empty() || path == ".") {
+        return Ok(c".".into());
+    }
+    if path.len() > MAX_PATH || !path.split('/').all(portable_name) {
+        return Err("invalid workspace path: use ordinary relative components separated by /, not '.', '..', reserved or internal names".into());
+    }
+    CString::new(path).map_err(|_| "invalid workspace path".into())
+}
+
+// Reopen only a numeric fd generated here. No caller bytes can reach /proc.
+fn reopen(proc_fds: &File, pin: &File, access: libc::c_int) -> Result<File, String> {
+    let fd_name = CString::new(pin.as_raw_fd().to_string()).expect("decimal fd is NUL-free");
+    let flags = access | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
+    // SAFETY: proc_fds is a pinned, verified procfs directory and pin stays live.
+    let fd = unsafe { libc::openat(proc_fds.as_raw_fd(), fd_name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(context(
+            "cannot access pinned entry",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: openat returned a new descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !identity(&metadata(pin)?, &metadata(&file)?) {
+        return Err("pinned entry identity mismatch".into());
+    }
+    Ok(file)
+}
+
+fn named(dir: RawFd, name: &CStr, expected: &Metadata) -> Result<bool, String> {
+    match scoped(dir, name, PIN) {
+        Ok(f) => Ok(identity(&metadata(&f)?, expected)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(context("cannot recheck entry", e)),
+    }
+}
+
+impl FileAccess {
+    pub fn open(root: &Path, writable: bool) -> Result<Self, String> {
+        if root.as_os_str().is_empty()
+            || root == Path::new("/")
+            || root.components().any(|c| c == Component::ParentDir)
+        {
+            return Err(
+                "select a dedicated workspace directory, not a filesystem root or parent traversal"
+                    .into(),
+            );
+        }
+        let root_path =
+            CString::new(root.as_os_str().as_bytes()).map_err(|_| "invalid configured root")?;
+        // An intentional mount can be the workspace root. Crossings are forbidden
+        // *below* it. The operator-supplied root itself cannot use a symlink.
+        let root = open2(
+            libc::AT_FDCWD,
+            &root_path,
+            PIN_DIR,
+            0,
+            NO_MAGICLINKS | NO_SYMLINKS,
+        )
+        .map_err(|e| {
+            context(
+                "cannot pin workspace (Linux openat2 and a real directory are required)",
+                e,
+            )
+        })?;
+        let system_root = open2(
+            libc::AT_FDCWD,
+            c"/",
+            PIN_DIR,
+            0,
+            NO_MAGICLINKS | NO_SYMLINKS,
+        )
+        .map_err(|e| context("cannot verify configured root", e))?;
+        if identity(&metadata(&root)?, &metadata(&system_root)?) {
+            return Err("the filesystem root is not a workspace".into());
+        }
+        scoped(root.as_raw_fd(), c".", PIN_DIR)
+            .map_err(|e| context("strict openat2 confinement unavailable", e))?;
+        let proc_path =
+            CString::new(format!("/proc/{}/fd", std::process::id())).expect("numeric pid");
+        let proc_fds = open2(
+            libc::AT_FDCWD,
+            &proc_path,
+            PIN_DIR,
+            0,
+            NO_MAGICLINKS | NO_SYMLINKS,
+        )
+        .map_err(|e| context("cannot pin the process's procfs descriptor directory", e))?;
+        let mut stat = MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: fstatfs initializes stat on success.
+        if unsafe { libc::fstatfs(proc_fds.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(context("cannot verify procfs", io::Error::last_os_error()));
+        }
+        if unsafe { stat.assume_init() }.f_type as libc::c_long != PROC_SUPER_MAGIC {
+            return Err("trusted procfs is required".into());
+        }
+        // Verify the pinned procfs table corresponds to this process's own fds.
+        reopen(&proc_fds, &root, libc::O_PATH | libc::O_DIRECTORY)?;
+        Ok(Self {
+            root,
+            proc_fds,
+            writable,
+        })
+    }
+
+    /// Sorted immediate names; never recurse or follow. Oversized directories
+    /// fail as a whole, including when hidden entries account for the excess.
+    pub fn list(&self, path: &str) -> Result<Vec<String>, String> {
+        let rel = relative(path, true)?;
+        let dir = scoped(
+            self.root.as_raw_fd(),
+            &rel,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+        .map_err(|e| context("cannot list directory", e))?;
+        let mut entries = DirStream::new(dir).map_err(|e| context("cannot read directory", e))?;
+        let mut total = 0;
+        let mut names = Vec::new();
+        while let Some(bytes) = entries
+            .next()
+            .map_err(|e| context("directory read failed", e))?
+        {
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            total += 1;
+            if total > MAX_ENTRIES {
+                return Err("directory exceeds scan limit (256 entries)".into());
+            }
+            let Ok(name) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if !portable_name(name) {
+                continue;
+            }
+            let entry = CString::new(name).expect("portable name is NUL-free");
+            let item = match scoped(entries.fd(), &entry, PIN) {
+                Ok(f) => f,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EXDEV | libc::ELOOP | libc::ENOENT | libc::ESTALE)
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(context("cannot safely inspect directory entry", e)),
+            };
+            let m = metadata(&item)?;
+            if m.is_dir() || regular(&m).is_ok() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    pub fn read(&self, path: &str) -> Result<String, String> {
+        let rel = relative(path, false)?;
+        let pin = scoped(self.root.as_raw_fd(), &rel, PIN)
+            .map_err(|e| context("cannot locate file", e))?;
+        let (text, after) = self.read_pinned(&pin)?;
+        if !named(self.root.as_raw_fd(), &rel, &after)? {
+            return Err("file changed while reading".into());
+        }
+        Ok(text)
+    }
+
+    fn read_pinned(&self, pin: &File) -> Result<(String, Metadata), String> {
+        let m = metadata(pin)?;
+        regular(&m)?;
+        if m.len() > MAX_BYTES as u64 {
+            return Err("file exceeds 65536-byte limit".into());
+        }
+        let file = reopen(&self.proc_fds, pin, libc::O_RDONLY)?;
+        let before = metadata(&file)?;
+        regular(&before)?;
+        if before.len() > MAX_BYTES as u64 {
+            return Err("file exceeds 65536-byte limit".into());
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| context("cannot read file", e))?;
+        if bytes.len() > MAX_BYTES {
+            return Err("file exceeds 65536-byte limit".into());
+        }
+        let after = metadata(&file)?;
+        regular(&after)?;
+        if !unchanged(&before, &after) || bytes.len() as u64 != after.len() {
+            return Err("file changed while reading".into());
+        }
+        if bytes.contains(&0) {
+            return Err("not a text file (NUL byte)".into());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".to_owned())?;
+        Ok((text, after))
+    }
+
+    pub fn write(&self, path: &str, content: &str, replace: bool) -> Result<(), String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        relative(path, false)?;
+        if content.len() > MAX_BYTES {
+            return Err("content exceeds 65536-byte limit".into());
+        }
+        if content.as_bytes().contains(&0) {
+            return Err("text content must not contain NUL".into());
+        }
+        let (parent_path, leaf) = path.rsplit_once('/').unwrap_or((".", path));
+        let parent_rel = CString::new(parent_path).expect("validated path");
+        let leaf = CString::new(leaf).expect("validated path");
+        let parent = scoped(self.root.as_raw_fd(), &parent_rel, PIN_DIR)
+            .map_err(|e| context("cannot open parent directory", e))?;
+        let pfd = parent.as_raw_fd();
+        let mut old = match scoped(pfd, &leaf, PIN) {
+            Ok(_) if !replace => {
+                return Err("create requires a new filename; entry already exists".into())
+            }
+            Ok(pin) => {
+                replaceable(&metadata(&pin)?)?;
+                // Refuse to destroy a binary, an oversized file, or a file we
+                // cannot read to verify it is ordinary bounded UTF-8 text.
+                let (_, m) = self.read_pinned(&pin)?;
+                // Check kernel write permissions to the exact target. Never
+                // truncate it, including in the event another hardlink exists.
+                let permission = reopen(&self.proc_fds, &pin, libc::O_WRONLY)?;
+                replaceable(&metadata(&permission)?)?;
+                simple_attributes(&permission)?;
+                Some((pin, m, permission))
+            }
+            Err(e) if !replace && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(context("cannot locate existing target", e)),
+        };
+
+        let mut stage = Stage::new(&parent)?;
+        regular(&metadata(&stage.file)?)?;
+        stage
+            .file
+            .write_all(content.as_bytes())
+            .map_err(|e| context("cannot write staging file", e))?;
+        if let Some((_, m, _)) = &old {
+            preserve_access(&stage.file, m)?;
+        }
+        stage
+            .file
+            .sync_data()
+            .map_err(|e| context("cannot flush staging file", e))?;
+        let ready = metadata(&stage.file)?;
+        regular(&ready)?;
+        let validate = || -> Result<(), String> {
+            regular(&metadata(&stage.file)?)?;
+            if ready.len() != content.len() as u64
+                || !named(pfd, &stage.name, &ready)?
+                || !named(self.root.as_raw_fd(), &parent_rel, &metadata(&parent)?)?
+            {
+                return Err("workspace changed during write preparation".into());
+            }
+            if let Some((pin, initial, permission)) = &old {
+                simple_attributes(permission)?;
+                let current = metadata(pin)?;
+                replaceable(&current)?;
+                if !unchanged(initial, &current) || !named(pfd, &leaf, initial)? {
+                    return Err("target changed during write preparation".into());
+                }
+            }
+            Ok(())
+        };
+        validate()?;
+        // NOREPLACE cannot clobber; EXCHANGE requires an existing target and
+        // never turns replace into create if another process removed it.
+        let flags = if replace {
+            libc::RENAME_EXCHANGE
+        } else {
+            libc::RENAME_NOREPLACE
+        };
+        if let Err(e) = rename2(pfd, &stage.name, &leaf, flags) {
+            // The names are different validated siblings, so EINVAL for these
+            // fixed flags indicates the filesystem/driver does not accept
+            // them. Permission, IO, read-only, conflict, mount and type errors
+            // never select the compatibility code.
+            if !unsupported(&e) {
+                return Err(context("atomic commit refused", e));
+            }
+            validate()?;
+            if let Some((pin, _, permission)) = old.take() {
+                // Still stage+rename: never modify an existing inode in place.
+                // POSIX rename cannot promise the target *still* exists across
+                // a concurrent host unlink. Such a second writer is unsupported.
+                let v9fs = is_v9fs(&stage.file);
+                if v9fs {
+                    // Windows WSL2 9p(drvfs)는 스테이징/대상 파일 핸들이 열린 채
+                    // renameat을 수행하면 커밋 직후 대상 조회가 ENOENT를 반환하므로,
+                    // 사전 검증 완료 후 renameat 직전에 두 핸들을 닫습니다.
+                    let stage_name = stage.name.clone();
+                    stage.armed = false;
+                    drop(stage);
+                    drop(permission);
+                    let rc = unsafe { libc::renameat(pfd, stage_name.as_ptr(), pfd, leaf.as_ptr()) };
+                    if rc != 0 {
+                        let err = io::Error::last_os_error();
+                        // 실패 시 남겨진 스테이징 파일을 정리합니다.
+                        let _ = unsafe { libc::unlinkat(pfd, stage_name.as_ptr(), 0) };
+                        return Err(context("compatible replacement refused", err));
+                    }
+                    if !named(pfd, &leaf, &ready)? {
+                        return Err("replacement published but host identity changed; inspect the workspace before retrying".into());
+                    }
+                    return Ok(());
+                }
+                let rc = unsafe { libc::renameat(pfd, stage.name.as_ptr(), pfd, leaf.as_ptr()) };
+                if rc != 0 {
+                    return Err(context(
+                        "compatible replacement refused",
+                        io::Error::last_os_error(),
+                    ));
+                }
+                stage.armed = false;
+                if !named(pfd, &leaf, &ready)? || metadata(&pin)?.nlink() != 0 {
+                    return Err("replacement published but host identity changed; inspect the workspace before retrying".into());
+                }
+                return Ok(());
+            }
+            return self.compatible_create(&mut stage, &leaf, content, &ready);
+        }
+        stage.armed = false; // After publication the old staging pathname is no longer ours.
+        if !named(pfd, &leaf, &ready)? {
+            return Err(
+                "destination changed during commit; inspect the workspace before retrying".into(),
+            );
+        }
+        if let Some((pin, prior, permission)) = old {
+            let displaced = scoped(pfd, &stage.name, PIN)
+                .map_err(|e| context("replacement published; cannot inspect displaced entry", e))?;
+            let occupant = metadata(&displaced)?;
+            if !identity(&occupant, &prior)
+                || replaceable(&metadata(&pin)?).is_err()
+                || occupant.mode() != prior.mode()
+                || occupant.uid() != prior.uid()
+                || occupant.gid() != prior.gid()
+                || occupant.len() != prior.len()
+                || occupant.mtime() != prior.mtime()
+                || occupant.mtime_nsec() != prior.mtime_nsec()
+                || simple_attributes(&permission).is_err()
+            {
+                // A host writer changed the target inside the last syscall
+                // window. Only try to restore if both names still match; never
+                // unlink an unrelated displaced file. Hostile races cannot be
+                // made atomic with this check (see module assumptions).
+                if named(pfd, &stage.name, &occupant)?
+                    && named(pfd, &leaf, &ready)?
+                    && rename2(pfd, &stage.name, &leaf, libc::RENAME_EXCHANGE).is_ok()
+                {
+                    stage.armed = true;
+                }
+                return Err("concurrent host modification during commit; inspect the workspace before retrying".into());
+            }
+            // Internal, generated staging name only. A caller cannot request unlink.
+            stage.unlink_if_same(&prior).map_err(|e| {
+                format!("replacement published; old staging entry was not cleaned: {e}")
+            })?;
+        }
+        Ok(())
+    }
+    fn compatible_create(
+        &self,
+        stage: &mut Stage<'_>,
+        leaf: &CStr,
+        content: &str,
+        ready: &Metadata,
+    ) -> Result<(), String> {
+        let dir = stage.parent.as_raw_fd();
+        // Publish the complete pinned inode with an exclusive hardlink when
+        // available; like O_EXCL, linkat fails on *any* existing destination.
+        match link_pinned(&self.proc_fds, &stage.file, dir, leaf) {
+            Ok(()) => {
+                if !named(dir, leaf, ready)?
+                    || !named(dir, &stage.name, ready)?
+                    || metadata(&stage.file)?.nlink() != 2
+                {
+                    return Err("new file published but identity changed; inspect the workspace before retrying".into());
+                }
+                stage.unlink_if_same(ready).map_err(|e| {
+                    format!("new file published but staging link was not cleaned: {e}")
+                })?;
+                stage.armed = false;
+                regular(&metadata(&stage.file)?)?;
+                return Ok(());
+            }
+            Err(e) if unsupported(&e) => (),
+            Err(e) => return Err(context("exclusive file publication refused", e)),
+        }
+        // For a share supporting neither rename flags nor hardlinks, only a
+        // just-created O_EXCL inode is ever opened for writing. The complete
+        // bounded payload is already in memory. On an I/O failure we *do not*
+        // remove a public pathname that could by then belong to another file.
+        let mut fresh = open2(dir, leaf, NEW_FLAGS, 0o600, SCOPED)
+            .map_err(|e| context("exclusive file creation refused", e))?;
+        let mut fill = || -> Result<(), String> {
+            let start = metadata(&fresh)?;
+            regular(&start)?;
+            if !named(dir, leaf, &start)? {
+                return Err("new entry changed".into());
+            }
+            fresh
+                .write_all(content.as_bytes())
+                .map_err(|e| context("write failed", e))?;
+            fresh.sync_data().map_err(|e| context("flush failed", e))?;
+            let end = metadata(&fresh)?;
+            regular(&end)?;
+            if end.len() != content.len() as u64 || !named(dir, leaf, &end)? {
+                return Err("new entry changed".into());
+            }
+            Ok(())
+        };
+        // No delete-by-user-name API, even as housekeeping on this branch.
+        fill().map_err(|e| format!("a new file may be incomplete; inspect it before retrying: {e}"))
+    }
+
+    /// 같은 워크스페이스 내부에서 일반 파일을 다른 경로로 원자적 이동(이름 변경)합니다.
+    /// 대상 경로에 파일이 이미 존재하면 덮어쓰지 않고 거부합니다.
+    pub fn move_file(&self, from: &str, to: &str) -> Result<(), String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        relative(from, false)?;
+        relative(to, false)?;
+        if from == to {
+            return Err("source and destination paths must differ".into());
+        }
+        let (src_parent_path, src_leaf_str) = from.rsplit_once('/').unwrap_or((".", from));
+        let (dst_parent_path, dst_leaf_str) = to.rsplit_once('/').unwrap_or((".", to));
+        let src_parent_rel = CString::new(src_parent_path).expect("validated path");
+        let dst_parent_rel = CString::new(dst_parent_path).expect("validated path");
+        let src_leaf = CString::new(src_leaf_str).expect("validated path");
+        let dst_leaf = CString::new(dst_leaf_str).expect("validated path");
+
+        let src_parent = scoped(self.root.as_raw_fd(), &src_parent_rel, PIN_DIR)
+            .map_err(|e| context("cannot open source parent directory", e))?;
+        let dst_parent = scoped(self.root.as_raw_fd(), &dst_parent_rel, PIN_DIR)
+            .map_err(|e| context("cannot open destination parent directory", e))?;
+
+        self.rename_exclusive(
+            &src_parent,
+            &src_parent_rel,
+            &src_leaf,
+            &dst_parent,
+            Some(&dst_parent_rel),
+            &dst_leaf,
+        )
+    }
+
+    /// 영구 삭제 대신 워크스페이스 내부 `.mcp-trash` 폴더로 일반 파일을 안전하게 격리 이동합니다.
+    /// 반환값은 `.mcp-trash/<생성된 파일명>` 형식의 워크스페이스 상대 경로입니다.
+    pub fn trash(&self, path: &str) -> Result<String, String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        relative(path, false)?;
+        let (src_parent_path, src_leaf_str) = path.rsplit_once('/').unwrap_or((".", path));
+        let src_parent_rel = CString::new(src_parent_path).expect("validated path");
+        let src_leaf = CString::new(src_leaf_str).expect("validated path");
+        let src_parent = scoped(self.root.as_raw_fd(), &src_parent_rel, PIN_DIR)
+            .map_err(|e| context("cannot open source parent directory", e))?;
+
+        let trash_dir = self.open_or_create_trash_dir()?;
+        let base = trash_base_name(path);
+        for attempt in 0..8u32 {
+            let name = build_trash_entry_name(&base, attempt);
+            let dst_leaf = CString::new(name.as_str()).expect("sanitized trash name");
+            match self.rename_exclusive(
+                &src_parent,
+                &src_parent_rel,
+                &src_leaf,
+                &trash_dir,
+                None,
+                &dst_leaf,
+            ) {
+                Ok(()) => return Ok(format!(".mcp-trash/{name}")),
+                Err(e) if e.contains("destination already exists") && attempt < 7 => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err("could not allocate a unique name in .mcp-trash".into())
+    }
+
+    /// 워크스페이스 루트 직속 `.mcp-trash` 디렉터리를 생성하거나 안전하게 고정(pin)합니다.
+    /// 심볼릭 링크·마운트 교차를 차단하기 위해 `SCOPED` + `PIN_DIR`로 검증합니다.
+    fn open_or_create_trash_dir(&self) -> Result<File, String> {
+        // SAFETY: root는 고정된 디렉터리 fd이며 상수 리터럴은 NUL 종료 문자열입니다.
+        let rc = unsafe { libc::mkdirat(self.root.as_raw_fd(), c".mcp-trash".as_ptr(), 0o700) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(context("cannot create .mcp-trash directory", err));
+            }
+        }
+        scoped(self.root.as_raw_fd(), c".mcp-trash", PIN_DIR)
+            .map_err(|e| context("cannot open .mcp-trash directory safely", e))
+    }
+
+    /// 일반 파일 하나를 대상 위치로 덮어쓰기 없이 이동합니다.
+    /// Linux `renameat2(RENAME_NOREPLACE)`를 우선 사용하고, 미지원(WSL2 9p 등) 시
+    /// 대상 부재·원본 불변성을 재검증한 뒤 `renameat`으로 폴백합니다.
+    fn rename_exclusive(
+        &self,
+        src_parent: &File,
+        src_parent_rel: &CStr,
+        src_leaf: &CStr,
+        dst_parent: &File,
+        dst_parent_rel: Option<&CStr>,
+        dst_leaf: &CStr,
+    ) -> Result<(), String> {
+        let src_pfd = src_parent.as_raw_fd();
+        let dst_pfd = dst_parent.as_raw_fd();
+
+        // 원본을 pin하고 일반 파일·쓰기 가능·단순 속성 여부를 검증합니다.
+        let src_pin =
+            scoped(src_pfd, src_leaf, PIN).map_err(|e| context("cannot locate source file", e))?;
+        let initial = metadata(&src_pin)?;
+        replaceable(&initial)?;
+        let permission = reopen(&self.proc_fds, &src_pin, libc::O_WRONLY)?;
+        replaceable(&metadata(&permission)?)?;
+        simple_attributes(&permission)?;
+
+        // 대상이 이미 존재하면 덮어쓰지 않고 즉시 거부합니다.
+        match scoped(dst_pfd, dst_leaf, PIN) {
+            Ok(_) => return Err("destination already exists".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(context("cannot inspect destination", e)),
+        }
+
+        let validate = || -> Result<(), String> {
+            let current = metadata(&src_pin)?;
+            replaceable(&current)?;
+            simple_attributes(&permission)?;
+            if !unchanged(&initial, &current)
+                || !named(src_pfd, src_leaf, &initial)?
+                || !named(self.root.as_raw_fd(), src_parent_rel, &metadata(src_parent)?)?
+            {
+                return Err("source changed during move preparation".into());
+            }
+            if let Some(rel) = dst_parent_rel {
+                if !named(self.root.as_raw_fd(), rel, &metadata(dst_parent)?)? {
+                    return Err("destination directory changed during move preparation".into());
+                }
+            }
+            match scoped(dst_pfd, dst_leaf, PIN) {
+                Ok(_) => Err("destination already exists".into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(context("cannot recheck destination", e)),
+            }
+        };
+
+        validate()?;
+        if let Err(e) = rename2_at(src_pfd, src_leaf, dst_pfd, dst_leaf, libc::RENAME_NOREPLACE) {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                return Err("destination already exists".into());
+            }
+            if !unsupported(&e) {
+                return Err(context("atomic move refused", e));
+            }
+            validate()?;
+            // WSL2 9p(drvfs)에서는 원본 파일의 O_PATH/O_WRONLY 핸들이 열린 채
+            // renameat 호출 시 NTFS 공유 잠금으로 이동 직후 조회가 ENOENT를 반환하므로
+            // 사전 검증 완료 직후 두 핸들을 모두 닫고 renameat을 수행합니다.
+            if is_v9fs(&src_pin) {
+                drop(permission);
+                drop(src_pin);
+            }
+            // SAFETY: 두 부모 디렉터리 fd와 CStr 경로가 모두 유효합니다.
+            let rc = unsafe { libc::renameat(src_pfd, src_leaf.as_ptr(), dst_pfd, dst_leaf.as_ptr()) };
+            if rc != 0 {
+                return Err(context("compatible move refused", io::Error::last_os_error()));
+            }
+        }
+        if !named(dst_pfd, dst_leaf, &initial)? {
+            return Err("file moved but destination identity changed; inspect the workspace".into());
+        }
+        Ok(())
+    }
+
+    /// 워크스페이스(또는 하위 경로)의 재귀적 파일·폴더 트리를 크기와 함께 반환합니다.
+    /// 대용량 빌드/캐시 폴더(`.git`, `node_modules`, `target`, `.tools` 등)는 기본 생략합니다.
+    pub fn tree(&self, path: &str, max_depth: usize) -> Result<String, String> {
+        let rel = relative(path, true)?;
+        let depth_limit = max_depth.clamp(1, MAX_TREE_DEPTH);
+        let root_dir = scoped(
+            self.root.as_raw_fd(),
+            &rel,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+        .map_err(|e| context("cannot open directory for tree", e))?;
+        let mut lines = Vec::new();
+        let mut truncated = false;
+        self.walk_tree(&root_dir, "", 0, depth_limit, &mut lines, &mut truncated)?;
+        if truncated {
+            lines.push(format!("... (truncated at {MAX_TREE_ENTRIES} entries)"));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// `openat2(SCOPED)` 기반으로 디렉터리를 안전하게 재귀 순회하며 트리 항목을 수집합니다.
+    fn walk_tree(
+        &self,
+        dir: &File,
+        prefix: &str,
+        depth: usize,
+        max_depth: usize,
+        lines: &mut Vec<String>,
+        truncated: &mut bool,
+    ) -> Result<(), String> {
+        let names = read_sorted_portable_names(dir)?;
+        for name in names {
+            if lines.len() >= MAX_TREE_ENTRIES {
+                *truncated = true;
+                return Ok(());
+            }
+            let c_name = CString::new(name.as_str()).expect("portable name");
+            let item = match scoped(dir.as_raw_fd(), &c_name, PIN) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let Ok(m) = metadata(&item) else { continue };
+            let rel_entry = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if m.is_dir() {
+                if is_default_ignored_dir(&name) {
+                    lines.push(format!("{rel_entry}/ (skipped)"));
+                    continue;
+                }
+                lines.push(format!("{rel_entry}/"));
+                if depth + 1 < max_depth {
+                    if let Ok(sub) = scoped(
+                        dir.as_raw_fd(),
+                        &c_name,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                    ) {
+                        self.walk_tree(&sub, &rel_entry, depth + 1, max_depth, lines, truncated)?;
+                    }
+                }
+            } else if regular(&m).is_ok() {
+                lines.push(format!("{rel_entry} ({} B)", m.len()));
+            }
+        }
+        Ok(())
+    }
+
+    /// 워크스페이스 전체(또는 하위 경로)의 UTF-8 텍스트 파일에서 대소문자 무시 부분 문자열을 검색합니다.
+    pub fn search(&self, query: &str, path: &str) -> Result<String, String> {
+        if query.is_empty() || query.len() > 256 {
+            return Err("query must be 1..=256 bytes".into());
+        }
+        let rel = relative(path, true)?;
+        let root_dir = scoped(
+            self.root.as_raw_fd(),
+            &rel,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+        .map_err(|e| context("cannot open directory for search", e))?;
+        let needle = query.to_ascii_lowercase();
+        let mut matches = Vec::new();
+        let mut scanned_files = 0usize;
+        let mut truncated = false;
+        self.walk_search(
+            &root_dir,
+            "",
+            0,
+            &needle,
+            &mut matches,
+            &mut scanned_files,
+            &mut truncated,
+        )?;
+        if matches.is_empty() {
+            return Ok(format!("No matches for '{query}' (scanned {scanned_files} files)."));
+        }
+        if truncated {
+            matches.push(format!(
+                "... (truncated at {} matches / {} files)",
+                MAX_SEARCH_MATCHES, MAX_SEARCH_FILES
+            ));
+        }
+        Ok(matches.join("\n"))
+    }
+
+    /// 검색 대상 텍스트 파일을 재귀 순회하며 매칭된 줄을 수집합니다.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_search(
+        &self,
+        dir: &File,
+        prefix: &str,
+        depth: usize,
+        needle_lower: &str,
+        matches: &mut Vec<String>,
+        scanned_files: &mut usize,
+        truncated: &mut bool,
+    ) -> Result<(), String> {
+        if depth > MAX_TREE_DEPTH {
+            return Ok(());
+        }
+        let names = read_sorted_portable_names(dir)?;
+        for name in names {
+            if matches.len() >= MAX_SEARCH_MATCHES || *scanned_files >= MAX_SEARCH_FILES {
+                *truncated = true;
+                return Ok(());
+            }
+            let c_name = CString::new(name.as_str()).expect("portable name");
+            let item = match scoped(dir.as_raw_fd(), &c_name, PIN) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let Ok(m) = metadata(&item) else { continue };
+            let rel_entry = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if m.is_dir() {
+                if is_default_ignored_dir(&name) {
+                    continue;
+                }
+                if let Ok(sub) = scoped(
+                    dir.as_raw_fd(),
+                    &c_name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                ) {
+                    self.walk_search(
+                        &sub,
+                        &rel_entry,
+                        depth + 1,
+                        needle_lower,
+                        matches,
+                        scanned_files,
+                        truncated,
+                    )?;
+                }
+            } else if regular(&m).is_ok() && m.len() <= MAX_BYTES as u64 {
+                *scanned_files += 1;
+                if let Ok((text, _)) = self.read_pinned(&item) {
+                    for (idx, line) in text.lines().enumerate() {
+                        if line.to_ascii_lowercase().contains(needle_lower) {
+                            let snippet: String = line.trim().chars().take(160).collect();
+                            matches.push(format!("{rel_entry}:{}: {snippet}", idx + 1));
+                            if matches.len() >= MAX_SEARCH_MATCHES {
+                                *truncated = true;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 워크스페이스(또는 하위 경로)의 일반 파일들을 POSIX ustar `.tar.gz`로 압축해 반환합니다.
+    /// 반환값은 `(gz_bytes, file_count, total_raw_bytes)`입니다.
+    pub fn archive_tar_gz(&self, path: &str) -> Result<(Vec<u8>, usize, usize), String> {
+        let rel = relative(path, true)?;
+        let root_dir = scoped(
+            self.root.as_raw_fd(),
+            &rel,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+        .map_err(|e| context("cannot open directory for archive", e))?;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut file_count = 0usize;
+        let mut total_raw = 0usize;
+        self.walk_archive(&root_dir, "", 0, &mut encoder, &mut file_count, &mut total_raw)?;
+        // POSIX tar 종료 블록(512바이트 0패딩 2개)을 기록합니다.
+        encoder
+            .write_all(&[0u8; 1024])
+            .map_err(|e| context("cannot finalize tar archive", e))?;
+        let gz = encoder
+            .finish()
+            .map_err(|e| context("cannot finish gzip stream", e))?;
+        if gz.len() > MAX_ARCHIVE_GZ_BYTES {
+            return Err(format!(
+                "compressed archive exceeds {} bytes limit; narrow 'path' to a subdirectory",
+                MAX_ARCHIVE_GZ_BYTES
+            ));
+        }
+        Ok((gz, file_count, total_raw))
+    }
+
+    /// 압축 대상 일반 파일을 `openat2(SCOPED)`로 안전하게 순회하며 tar 엔트리를 기록합니다.
+    fn walk_archive(
+        &self,
+        dir: &File,
+        prefix: &str,
+        depth: usize,
+        out: &mut impl Write,
+        file_count: &mut usize,
+        total_raw: &mut usize,
+    ) -> Result<(), String> {
+        if depth > MAX_TREE_DEPTH {
+            return Ok(());
+        }
+        let names = read_sorted_portable_names(dir)?;
+        for name in names {
+            let c_name = CString::new(name.as_str()).expect("portable name");
+            let item = match scoped(dir.as_raw_fd(), &c_name, PIN) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let Ok(m) = metadata(&item) else { continue };
+            let rel_entry = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if m.is_dir() {
+                if is_default_ignored_dir(&name) {
+                    continue;
+                }
+                if let Ok(sub) = scoped(
+                    dir.as_raw_fd(),
+                    &c_name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                ) {
+                    self.walk_archive(&sub, &rel_entry, depth + 1, out, file_count, total_raw)?;
+                }
+            } else if regular(&m).is_ok() {
+                let len = m.len() as usize;
+                if *file_count >= MAX_ARCHIVE_FILES || *total_raw + len > MAX_ARCHIVE_RAW_BYTES {
+                    return Err(format!(
+                        "archive budget exceeded (max {MAX_ARCHIVE_FILES} files or {MAX_ARCHIVE_RAW_BYTES} raw bytes); narrow 'path' to a subdirectory"
+                    ));
+                }
+                let file = reopen(&self.proc_fds, &item, libc::O_RDONLY)?;
+                let mut data = Vec::with_capacity(len.min(64 * 1024));
+                (&file)
+                    .take((MAX_ARCHIVE_RAW_BYTES - *total_raw + 1) as u64)
+                    .read_to_end(&mut data)
+                    .map_err(|e| context("cannot read file for archive", e))?;
+                if *total_raw + data.len() > MAX_ARCHIVE_RAW_BYTES {
+                    return Err("archive raw size limit exceeded".into());
+                }
+                write_ustar_entry(out, &rel_entry, &data, m.mode() & 0o777)?;
+                *file_count += 1;
+                *total_raw += data.len();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 트리·검색·압축 시 기본적으로 건너뛸 대용량 빌드/캐시/버전관리 디렉터리인지 판별합니다.
+fn is_default_ignored_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".tools"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | ".venv"
+            | ".mcp-trash"
+    )
+}
+
+/// 열린 디렉터리에서 안전한 이름만 정렬해 읽어옵니다(최대 `MAX_ENTRIES` 제한).
+fn read_sorted_portable_names(dir: &File) -> Result<Vec<String>, String> {
+    let dup = scoped(
+        dir.as_raw_fd(),
+        c".",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )
+    .map_err(|e| context("cannot inspect directory", e))?;
+    let mut entries = DirStream::new(dup).map_err(|e| context("cannot read directory", e))?;
+    let mut names = Vec::new();
+    let mut total = 0usize;
+    while let Some(bytes) = entries
+        .next()
+        .map_err(|e| context("directory read failed", e))?
+    {
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        total += 1;
+        if total > MAX_ENTRIES * 4 {
+            break;
+        }
+        if let Ok(name) = std::str::from_utf8(&bytes) {
+            if portable_name(name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// 단일 파일을 POSIX ustar 512바이트 헤더 + 본문 + 512바이트 패딩 형식으로 기록합니다.
+fn write_ustar_entry(out: &mut impl Write, rel_path: &str, data: &[u8], mode: u32) -> Result<(), String> {
+    let (prefix, name) = split_ustar_path(rel_path)?;
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    let mode_str = format!("{:07o}\0", if mode == 0 { 0o644 } else { mode });
+    header[100..108].copy_from_slice(mode_str.as_bytes());
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_str = format!("{:011o}\0", data.len());
+    header[124..136].copy_from_slice(size_str.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0'; // regular file
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    if !prefix.is_empty() {
+        header[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    }
+    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+    let chk_str = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(chk_str.as_bytes());
+
+    out.write_all(&header)
+        .map_err(|e| context("cannot write tar header", e))?;
+    out.write_all(data)
+        .map_err(|e| context("cannot write tar body", e))?;
+    let pad = (512 - (data.len() % 512)) % 512;
+    if pad > 0 {
+        out.write_all(&vec![0u8; pad])
+            .map_err(|e| context("cannot write tar padding", e))?;
+    }
+    Ok(())
+}
+
+/// POSIX ustar 경로 길이 제한(name 100B, prefix 155B)에 맞게 경로를 분할합니다.
+fn split_ustar_path(path: &str) -> Result<(&str, &str), String> {
+    if path.len() <= 100 {
+        return Ok(("", path));
+    }
+    if let Some((prefix, name)) = path.rsplit_once('/') {
+        if prefix.len() <= 155 && name.len() <= 100 {
+            return Ok((prefix, name));
+        }
+    }
+    Err(format!("path too long for tar header: {path}"))
+}
+
+const NEW_FLAGS: libc::c_int = libc::O_WRONLY
+    | libc::O_CREAT
+    | libc::O_EXCL
+    | libc::O_NOFOLLOW
+    | libc::O_NONBLOCK
+    | libc::O_NOCTTY;
+fn unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+    )
+}
+
+// Fault injection is only compiled in unit tests; there is no feature,
+// argument, environment variable or protocol setting that selects this path.
+#[cfg(test)]
+thread_local! {
+    static TEST_PUBLISH_ERRNO: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn link_pinned(proc_fds: &File, stage: &File, dir: RawFd, leaf: &CStr) -> io::Result<()> {
+    #[cfg(test)]
+    if let n @ 1.. = TEST_PUBLISH_ERRNO.with(|v| v.get().1) {
+        return Err(io::Error::from_raw_os_error(n));
+    }
+    let number = CString::new(stage.as_raw_fd().to_string()).expect("numeric file descriptor");
+    // Only follow this trusted procfs reference to our own pinned stage.
+    let rc = unsafe {
+        libc::linkat(
+            proc_fds.as_raw_fd(),
+            number.as_ptr(),
+            dir,
+            leaf.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// 단일 디렉터리 내부에서 `renameat2` 시스템 콜을 호출합니다.
+fn rename2(dir: RawFd, source: &CStr, target: &CStr, flags: libc::c_uint) -> io::Result<()> {
+    rename2_at(dir, source, dir, target, flags)
+}
+
+/// 두 디렉터리 디스크립터 사이에서 `renameat2` 시스템 콜을 호출합니다.
+fn rename2_at(
+    src_dir: RawFd,
+    source: &CStr,
+    dst_dir: RawFd,
+    target: &CStr,
+    flags: libc::c_uint,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if let n @ 1.. = TEST_PUBLISH_ERRNO.with(|v| v.get().0) {
+        return Err(io::Error::from_raw_os_error(n));
+    }
+    // SAFETY: both NUL-terminated names and their parent fds are live for this call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            src_dir,
+            source.as_ptr(),
+            dst_dir,
+            target.as_ptr(),
+            flags,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// 휴지통 파일명에 넣을 안전한 원본 경로 표기를 만듭니다(`/` -> `__`, 최대 160바이트).
+fn trash_base_name(path: &str) -> String {
+    let flat = path.replace('/', "__");
+    if flat.len() <= 160 {
+        return flat;
+    }
+    // UTF-8 문자 경계를 지키면서 뒤쪽 파일명 위주로 보존합니다.
+    let mut start = flat.len() - 160;
+    while !flat.is_char_boundary(start) {
+        start += 1;
+    }
+    flat[start..].to_string()
+}
+
+/// 타임스탬프·시도 번호·원본 경로 표기를 조합해 충돌 없는 `.mcp-trash` 파일명을 생성합니다.
+fn build_trash_entry_name(base: &str, attempt: u32) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    if attempt == 0 {
+        format!("{secs}-{seq}-{base}")
+    } else {
+        format!("{secs}-{seq}-{attempt}-{base}")
+    }
+}
+
+struct Stage<'a> {
+    parent: &'a File,
+    name: CString,
+    file: File,
+    armed: bool,
+}
+impl<'a> Stage<'a> {
+    fn new(parent: &'a File) -> Result<Self, String> {
+        for _ in 0..8 {
+            let mut bytes = [0u8; 16];
+            let mut filled = 0;
+            while filled < bytes.len() {
+                // SAFETY: bytes[filled..] is writable for the requested size.
+                let n = unsafe {
+                    libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
+                };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(context("cannot obtain a private staging name", e));
+                }
+                if n == 0 {
+                    return Err("cannot obtain a private staging name".into());
+                }
+                filled += n as usize;
+            }
+            let name = CString::new(format!(
+                ".workspace-mcp-stage-{:032x}",
+                u128::from_ne_bytes(bytes)
+            ))
+            .expect("hex is NUL-free");
+            match open2(parent.as_raw_fd(), &name, NEW_FLAGS, 0o600, SCOPED) {
+                Ok(file) => {
+                    return Ok(Self {
+                        parent,
+                        name,
+                        file,
+                        armed: true,
+                    })
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(context("cannot create staging file", e)),
+            }
+        }
+        Err("cannot allocate an unused staging name".into())
+    }
+    fn unlink_if_same(&self, expected: &Metadata) -> Result<(), String> {
+        if !named(self.parent.as_raw_fd(), &self.name, expected)? {
+            return Err("staging entry changed".into());
+        }
+        // SAFETY: only the generated private leaf is accepted, never a path
+        // supplied by the client; flags=0 cannot remove a directory.
+        if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
+            return Err(context(
+                "cannot remove internal staging entry",
+                io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+}
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(m) = self.file.metadata() {
+                let _ = self.unlink_if_same(&m);
+            }
+        }
+    }
+}
+
+struct DirStream(*mut libc::DIR);
+impl DirStream {
+    fn new(dir: File) -> io::Result<Self> {
+        let fd = dir.into_raw_fd();
+        // SAFETY: fdopendir takes ownership only on success.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            let e = io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            Err(e)
+        } else {
+            Ok(Self(stream))
+        }
+    }
+    fn fd(&self) -> RawFd {
+        unsafe { libc::dirfd(self.0) }
+    }
+    fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // SAFETY: this object owns a live DIR, accessed exclusively. readdir's
+        // NUL-terminated d_name is copied before the next call. errno
+        // distinguishes a normal end of stream from an iteration error.
+        unsafe {
+            *libc::__errno_location() = 0;
+            let entry = libc::readdir(self.0);
+            if entry.is_null() {
+                let e = io::Error::last_os_error();
+                return if e.raw_os_error() == Some(0) {
+                    Ok(None)
+                } else {
+                    Err(e)
+                };
+            }
+            let ptr = std::ptr::addr_of!((*entry).d_name).cast::<libc::c_char>();
+            Ok(Some(CStr::from_ptr(ptr).to_bytes().to_vec()))
+        }
+    }
+}
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        ffi::OsString,
+        fs,
+        os::unix::ffi::OsStringExt,
+        os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Temp {
+        base: PathBuf,
+        root: PathBuf,
+    }
+    impl Temp {
+        fn new() -> Self {
+            loop {
+                let base = std::env::temp_dir().join(format!(
+                    "workspace-mcp-fs-test-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::DirBuilder::new().mode(0o700).create(&base) {
+                    Ok(()) => {
+                        let root = base.join("workspace");
+                        fs::create_dir(&root).unwrap();
+                        return Self { base, root };
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create test workspace: {e}"),
+                }
+            }
+        }
+        fn ops(&self, write: bool) -> FsOps {
+            FileAccess::open(&self.root, write).unwrap()
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn root_is_pinned_and_never_acquired_through_a_symlink() {
+        let t = Temp::new();
+        fs::create_dir(t.root.join("sub")).unwrap();
+        let link = t.base.join("indirect");
+        symlink(&t.root, &link).unwrap();
+        assert!(FileAccess::open(&link, false).is_err());
+        assert!(FileAccess::open(&link.join("sub"), false).is_err());
+        assert!(FileAccess::open(Path::new("/"), false).is_err());
+
+        fs::write(t.root.join("which"), "original").unwrap();
+        let op = t.ops(false);
+        fs::rename(&t.root, t.base.join("pinned")).unwrap();
+        fs::create_dir(&t.root).unwrap();
+        fs::write(t.root.join("which"), "replacement directory").unwrap();
+        assert_eq!(op.read("which").unwrap(), "original");
+    }
+
+    #[test]
+    fn create_read_list_and_strict_replace_round_trip() {
+        let t = Temp::new();
+        fs::create_dir(t.root.join("측정 폴더")).unwrap();
+        let op = t.ops(true);
+        let p = "측정 폴더/메모 1.txt";
+        op.write(p, "처음\n", false).unwrap();
+        assert_eq!(op.read(p).unwrap(), "처음\n");
+        assert_eq!(op.list("").unwrap(), ["측정 폴더"]);
+        assert_eq!(op.list(".").unwrap(), ["측정 폴더"]);
+        assert_eq!(op.list("측정 폴더").unwrap(), ["메모 1.txt"]);
+        assert!(op.write(p, "duplicate", false).is_err());
+        assert!(op.write("missing", "no upsert", true).is_err());
+        assert!(!t.root.join("missing").exists());
+        assert!(op
+            .write("does-not-exist/file", "no parent creation", false)
+            .is_err());
+        assert!(!t.root.join("does-not-exist").exists());
+        let local = t.root.join(p);
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o750)).unwrap();
+        let pinned_old = File::open(&local).unwrap();
+        let before = pinned_old.metadata().unwrap();
+        op.write(p, "갱신\n", true).unwrap();
+        assert_eq!(op.read(p).unwrap(), "갱신\n");
+        let after = fs::metadata(&local).unwrap();
+        assert!(!identity(&before, &after)); // staged, never truncated in place
+        assert_eq!(after.mode() & 0o7777, 0o750);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(fs::read_dir(t.root.join("측정 폴더")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn readonly_denies_both_write_modes() {
+        let t = Temp::new();
+        fs::write(t.root.join("keep"), "unchanged").unwrap();
+        let op = t.ops(false);
+        assert_eq!(op.read("keep").unwrap(), "unchanged");
+        assert!(op.write("new", "no", false).is_err());
+        assert!(op.write("keep", "no", true).is_err());
+        assert_eq!(
+            fs::read_to_string(t.root.join("keep")).unwrap(),
+            "unchanged"
+        );
+        assert!(!t.root.join("new").exists());
+    }
+
+    #[test]
+    fn paths_are_portable_relative_and_hidden_components_are_inaccessible() {
+        let t = Temp::new();
+        fs::create_dir(t.root.join(".git")).unwrap();
+        fs::write(t.root.join(".git/config"), "private").unwrap();
+        fs::write(t.root.join(".env"), "private").unwrap();
+        fs::write(
+            t.root.join(OsString::from_vec(vec![0xff])),
+            "unrepresentable",
+        )
+        .unwrap();
+        fs::write(t.root.join("public"), "normal").unwrap();
+        let op = t.ops(true);
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/../x",
+            "a/./x",
+            "/tmp/x",
+            "//server/share",
+            r"C:\x",
+            r"\root\x",
+            r"folder\name",
+            "name:stream",
+            ".env",
+            ".git/config",
+            "a/.secret",
+            "p/",
+            "a//b",
+            "bad\0n",
+            "a\nb",
+            "trailing ",
+            "trailing.",
+            "COM1.txt",
+            "lpt².idx",
+            "Con .txt",
+            "aux",
+            "NULL~1.TXT",
+            "file?.txt",
+            "dir|name",
+        ] {
+            assert!(op.read(invalid).is_err(), "{invalid:?}");
+            assert!(op.write(invalid, "", false).is_err(), "{invalid:?}");
+            assert!(op.write(invalid, "", true).is_err(), "{invalid:?}");
+            if !matches!(invalid, "" | ".") {
+                assert!(op.list(invalid).is_err(), "{invalid:?}");
+            }
+        }
+        assert!(relative(&"a".repeat(MAX_NAME + 1), false).is_err());
+        assert!(relative(&"x/".repeat(MAX_PATH), false).is_err());
+        assert_eq!(op.list(".").unwrap(), ["public"]);
+    }
+
+    #[test]
+    fn links_and_special_entries_are_neither_opened_nor_overwritten() {
+        let t = Temp::new();
+        let outside = t.base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), "untouched").unwrap();
+        symlink(outside.join("sentinel"), t.root.join("leaf-link")).unwrap();
+        symlink(&outside, t.root.join("dir-link")).unwrap();
+        symlink(outside.join("absent"), t.root.join("dangling")).unwrap();
+        fs::hard_link(outside.join("sentinel"), t.root.join("hard")).unwrap();
+        let fifo = CString::new(t.root.join("pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // An inert socket inode exercises file-type handling without opening a
+        // listening network/IPC socket in restricted test environments.
+        let socket = CString::new(t.root.join("socket").as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::mknod(socket.as_ptr(), libc::S_IFSOCK | 0o600, 0) },
+            0
+        );
+        fs::write(t.root.join("allowed"), "fine").unwrap();
+        let op = t.ops(true);
+        for p in [
+            "leaf-link",
+            "dir-link/sentinel",
+            "dangling",
+            "hard",
+            "pipe",
+            "socket",
+        ] {
+            assert!(op.read(p).is_err(), "{p}");
+            assert!(op.write(p, "blocked", true).is_err(), "{p}");
+            assert!(op.write(p, "blocked", false).is_err(), "{p}");
+        }
+        assert!(op.list("dir-link").is_err());
+        assert!(op.write("dir-link/new", "blocked", false).is_err());
+        assert_eq!(op.list(".").unwrap(), ["allowed"]);
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel")).unwrap(),
+            "untouched"
+        );
+        assert!(!outside.join("new").exists());
+    }
+
+    #[test]
+    fn utf8_only_and_io_are_exactly_bounded_in_both_directions() {
+        let t = Temp::new();
+        let op = t.ops(true);
+        let max = "a".repeat(MAX_BYTES);
+        let over = format!("{max}a");
+        op.write("edge", &max, false).unwrap();
+        assert_eq!(op.read("edge").unwrap(), max);
+        assert!(op.write("edge", &over, true).is_err());
+        assert_eq!(op.read("edge").unwrap(), max);
+        assert!(op.write("too-big", &over, false).is_err());
+        assert!(op.write("nul", "one\0two", false).is_err());
+        for (name, bytes) in [
+            ("large", over.as_bytes()),
+            ("invalid", &[0xffu8][..]),
+            ("binary", b"a\0b".as_slice()),
+        ] {
+            fs::write(t.root.join(name), bytes).unwrap();
+            assert!(op.read(name).is_err());
+            assert!(op.write(name, "do not destroy", true).is_err());
+            assert_eq!(fs::read(t.root.join(name)).unwrap().as_slice(), bytes);
+        }
+    }
+
+    #[test]
+    fn scan_budget_includes_hidden_and_filtered_entries_without_partial_results() {
+        let t = Temp::new();
+        let op = t.ops(false);
+        fs::write(t.root.join("visible"), "").unwrap();
+        for n in 1..MAX_ENTRIES {
+            fs::write(t.root.join(format!(".hidden-{n}")), "").unwrap();
+        }
+        assert_eq!(op.list(".").unwrap(), ["visible"]);
+        fs::write(t.root.join(".one-more"), "").unwrap();
+        assert!(op.list(".").unwrap_err().contains("256"));
+    }
+
+    #[test]
+    fn replacement_respects_readonly_bits_special_modes_and_visible_xattrs() {
+        let t = Temp::new();
+        let path = t.root.join("target");
+        fs::write(&path, "old").unwrap();
+        let op = t.ops(true);
+        for mode in [0o444, 0o4644, 0o2644, 0o1644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(op.write("target", "new", true).is_err(), "{mode:o}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe {
+            libc::setxattr(
+                cpath.as_ptr(),
+                c"user.workspace_mcp_test".as_ptr(),
+                b"x".as_ptr().cast(),
+                1,
+                0,
+            )
+        };
+        if rc != 0 {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EOPNOTSUPP)
+            );
+            return; // this filesystem cannot supply an xattr fixture
+        }
+        assert!(op.write("target", "new", true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[test]
+    fn compatibility_publication_on_shares_without_rename_flags_or_hardlinks() {
+        let t = Temp::new();
+        let op = t.ops(true);
+        for (n, link_errno) in [0, libc::EOPNOTSUPP, libc::ENOSYS].into_iter().enumerate() {
+            TEST_PUBLISH_ERRNO.with(|v| v.set((libc::EOPNOTSUPP, link_errno)));
+            let path = format!("case-{n}");
+            op.write(&path, "new", false).unwrap();
+            assert_eq!(op.read(&path).unwrap(), "new");
+            assert!(op.write(&path, "no clobber", false).is_err());
+            let hold = File::open(t.root.join(&path)).unwrap();
+            op.write(&path, "updated", true).unwrap();
+            assert_eq!(op.read(&path).unwrap(), "updated");
+            let mut original = String::new();
+            (&hold).read_to_string(&mut original).unwrap();
+            assert_eq!(original, "new"); // never writes even through a formerly valid file fd
+            assert!(!identity(
+                &hold.metadata().unwrap(),
+                &fs::metadata(t.root.join(&path)).unwrap()
+            ));
+            assert!(op.write("missing", "no upsert", true).is_err());
+        }
+        TEST_PUBLISH_ERRNO.with(|v| v.set((0, 0)));
+        assert_eq!(fs::read_dir(&t.root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn compatibility_is_never_selected_to_bypass_a_denial() {
+        let t = Temp::new();
+        let op = t.ops(true);
+        fs::write(t.root.join("existing"), "old").unwrap();
+        for errno in [libc::EPERM, libc::EACCES, libc::EXDEV, libc::EROFS] {
+            TEST_PUBLISH_ERRNO.with(|v| v.set((errno, 0)));
+            assert!(op.write("new", "not created", false).is_err());
+            assert!(op.write("existing", "not updated", true).is_err());
+            assert!(!t.root.join("new").exists());
+            assert_eq!(op.read("existing").unwrap(), "old");
+        }
+        TEST_PUBLISH_ERRNO.with(|v| v.set((libc::EINVAL, libc::EPERM)));
+        assert!(op.write("denied-link", "not created", false).is_err());
+        assert!(!t.root.join("denied-link").exists());
+        TEST_PUBLISH_ERRNO.with(|v| v.set((0, 0)));
+        assert_eq!(fs::read_dir(&t.root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn strict_resolver_rejects_a_real_mount_crossing_without_privileged_test_setup() {
+        // procfs, required by this implementation, is a separate Linux mount.
+        // Pin its parent and attempt only an O_PATH metadata lookup, never I/O.
+        let system = open2(
+            libc::AT_FDCWD,
+            c"/",
+            PIN_DIR,
+            0,
+            NO_MAGICLINKS | NO_SYMLINKS,
+        )
+        .unwrap();
+        let result = scoped(system.as_raw_fd(), c"proc", PIN_DIR).unwrap_err();
+        assert_eq!(result.raw_os_error(), Some(libc::EXDEV));
+    }
+}

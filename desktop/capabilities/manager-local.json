@@ -1,0 +1,4 @@
+{
+  "identifier":"manager-local", "description":"Bundled manager window only. No generic filesystem, shell, clipboard, HTTP, dialog, or window-management commands.",
+  "windows":["main"], "permissions":["manager-ui"]
+}

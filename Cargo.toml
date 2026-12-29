@@ -1,0 +1,35 @@
+[package]
+name = "workspace-mcp"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.90"
+description = "Local stdio MCP for explicitly approved multi-workspace profiles"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+flate2 = "1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[lib]
+name = "workspace_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "workspace-mcp"
+path = "src/bin/workspace-mcp.rs"
+
+[[bin]]
+name = "workspace-mcp-server"
+path = "src/bin/workspace-mcp-server.rs"

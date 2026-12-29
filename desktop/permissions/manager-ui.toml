@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "manager-ui"
+description = "Allow only the native profile manager's bounded operations. Folder paths come from the OS picker, never from script."
+commands.allow = ["manager_state", "pick_folders", "edit_folder", "toggle_folder", "remove_folder", "discard_draft", "apply_profile", "start_session", "stop_session", "tunnel_status", "start_tunnel", "stop_tunnel", "get_locale", "set_locale"]

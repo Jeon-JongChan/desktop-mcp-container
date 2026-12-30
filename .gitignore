@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 *.zip
 .DS_Store
-.tools/
+.tools/*
+!.tools/setup-build-portable.ps1
+!.tools/build-release.ps1
 .docs/

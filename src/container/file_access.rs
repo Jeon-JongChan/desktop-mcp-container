@@ -526,6 +526,105 @@ impl FileAccess {
         self.write_bounded(path, content, replace, MAX_BYTES)
     }
 
+    /// 최대 2 MiB 바이너리 바이트를 안전하게 스테이징·원자적 교체로 저장합니다(`workspace_upload` inline용).
+    pub fn write_binary(&self, path: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        relative(path, false)?;
+        if bytes.len() > MAX_ARCHIVE_INLINE_GZ_BYTES {
+            return Err(format!(
+                "binary payload exceeds {MAX_ARCHIVE_INLINE_GZ_BYTES}-byte inline limit; use delivery='url' for up to 1 GiB"
+            ));
+        }
+        let (parent_path, leaf) = path.rsplit_once('/').unwrap_or((".", path));
+        let parent_rel = CString::new(parent_path).expect("validated path");
+        let leaf = CString::new(leaf).expect("validated path");
+        let parent = scoped(self.root.as_raw_fd(), &parent_rel, PIN_DIR)
+            .map_err(|e| context("cannot open parent directory", e))?;
+        let pfd = parent.as_raw_fd();
+        let mut old = match scoped(pfd, &leaf, PIN) {
+            Ok(_) if !replace => {
+                return Err("create requires a new filename; entry already exists".into())
+            }
+            Ok(pin) => {
+                let m = metadata(&pin)?;
+                replaceable(&m)?;
+                let permission = reopen(&self.proc_fds, &pin, libc::O_WRONLY)?;
+                replaceable(&metadata(&permission)?)?;
+                simple_attributes(&permission)?;
+                Some((pin, m, permission))
+            }
+            Err(e) if !replace && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(context("cannot locate existing target", e)),
+        };
+
+        let mut stage = Stage::new(&parent)?;
+        regular(&metadata(&stage.file)?)?;
+        stage
+            .file
+            .write_all(bytes)
+            .map_err(|e| context("cannot write staging file", e))?;
+        if let Some((_, m, _)) = &old {
+            preserve_access(&stage.file, m)?;
+        }
+        stage
+            .file
+            .sync_data()
+            .map_err(|e| context("cannot flush staging file", e))?;
+        let ready = metadata(&stage.file)?;
+        regular(&ready)?;
+        let flags = if replace {
+            libc::RENAME_EXCHANGE
+        } else {
+            libc::RENAME_NOREPLACE
+        };
+        if let Err(e) = rename2(pfd, &stage.name, &leaf, flags) {
+            if !unsupported(&e) {
+                return Err(context("atomic binary commit refused", e));
+            }
+            if let Some((_, _, permission)) = old.take() {
+                let stage_name = stage.name.clone();
+                if is_v9fs(&stage.file) {
+                    stage.armed = false;
+                    drop(stage);
+                    drop(permission);
+                    let rc = unsafe { libc::renameat(pfd, stage_name.as_ptr(), pfd, leaf.as_ptr()) };
+                    if rc != 0 {
+                        let err = io::Error::last_os_error();
+                        let _ = unsafe { libc::unlinkat(pfd, stage_name.as_ptr(), 0) };
+                        return Err(context("compatible binary replacement refused", err));
+                    }
+                    return Ok(());
+                }
+                let rc = unsafe { libc::renameat(pfd, stage_name.as_ptr(), pfd, leaf.as_ptr()) };
+                if rc != 0 {
+                    return Err(context(
+                        "compatible binary replacement refused",
+                        io::Error::last_os_error(),
+                    ));
+                }
+                stage.armed = false;
+                return Ok(());
+            }
+            // create 폴백: O_EXCL로 새 파일 생성 후 바이너리 기록
+            let mut fresh = open2(pfd, &leaf, NEW_FLAGS, 0o600, SCOPED)
+                .map_err(|e| context("exclusive binary creation refused", e))?;
+            fresh
+                .write_all(bytes)
+                .map_err(|e| context("binary write failed", e))?;
+            fresh
+                .sync_data()
+                .map_err(|e| context("binary flush failed", e))?;
+            return Ok(());
+        }
+        stage.armed = false;
+        if let Some((_, prior, _)) = old {
+            let _ = stage.unlink_if_same(&prior);
+        }
+        Ok(())
+    }
+
     /// 기존 UTF-8 파일(최대 2 MiB)에서 정확히 1회 일치하는 `old_text`를 `new_text`로 부분 치환합니다.
     /// 내부 커밋은 `write_bounded`의 원자적 스테이징·교체 경로를 그대로 재사용합니다.
     pub fn patch(&self, path: &str, old_text: &str, new_text: &str) -> Result<String, String> {

@@ -297,5 +297,12 @@
   "trash.emptyBtn": "Empty Trash",
   "trash.close": "Close",
   "trash.restored": "Restored file: {path}",
-  "trash.emptied": "Removed {n} file(s) from trash."
+  "trash.emptied": "Removed {n} file(s) from trash.",
+  "log.mcpUpload": "File uploaded",
+  "conn.modeLhr": "localhost.run (Free · No signup · Built-in SSH backup tunnel)",
+  "tun.warning": "DNS Pending",
+  "tun.starting_lhr": "Requesting a localhost.run SSH tunnel URL...",
+  "tun.running_lhr": "localhost.run tunnel connected. A new URL is issued on each start.",
+  "tun.dns_unregistered": "Cloudflare temporary DNS is not registered yet (NXDOMAIN). Wait a moment or switch to localhost.run mode.",
+  "tun.spawn_ssh_err": "Failed to launch system SSH client (ssh): {0}"
 }

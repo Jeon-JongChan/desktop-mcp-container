@@ -5,8 +5,14 @@ fn main() {
         std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
     );
     let cf_dir = manifest_dir.join("..").join(".tools").join(".build").join("cloudflared");
-    let gz_path = cf_dir.join("cloudflared-windows-amd64.exe.gz");
-    let sha_path = cf_dir.join("cloudflared.sha256");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let (gz_name, sha_name) = if target_os == "linux" {
+        ("cloudflared-linux-amd64.gz", "cloudflared-linux-amd64.sha256")
+    } else {
+        ("cloudflared-windows-amd64.exe.gz", "cloudflared.sha256")
+    };
+    let gz_path = cf_dir.join(gz_name);
+    let sha_path = cf_dir.join(sha_name);
     println!("cargo:rerun-if-changed={}", gz_path.display());
     println!("cargo:rerun-if-changed={}", sha_path.display());
     if gz_path.is_file() && sha_path.is_file() {

@@ -8,28 +8,30 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use workspace_mcp::host::profile_store as profile;
+use workspace_mcp::host::profile_store::{self as profile, Mode};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const MAX_HTTP_WORKERS: usize = 8;
+const MAX_HTTP_WORKERS: usize = 64;
 const DOWNLOAD_TTL_SECS: u64 = 600; // 실패·미다운로드 시 10분 후 만료 삭제
 const MAX_PENDING_DOWNLOADS: usize = 4;
+const MAX_PENDING_UPLOADS: usize = 8;
 const MAX_DISK_ARCHIVE_FILES: usize = 10_000;
 const MAX_DISK_ARCHIVE_RAW_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_DISK_ARCHIVE_GZ_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MAX_DISK_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 /// 디스크에 저장되는 비비밀 원격 터널 사용자 설정입니다(`named_token`은 절대 저장하지 않습니다).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,16 +127,29 @@ impl Drop for PendingDownload {
 }
 type DownloadStore = Arc<Mutex<HashMap<String, PendingDownload>>>;
 
+/// 10분 만료 대용량 파일 업로드 티켓(`rw` 워크스페이스 전용)을 보관합니다.
+#[derive(Clone)]
+struct PendingUpload {
+    workspace_id: String,
+    workspace_path: PathBuf,
+    rel_path: String,
+    replace: bool,
+    alias: String,
+    expires_at: Instant,
+}
+type UploadStore = Arc<Mutex<HashMap<String, PendingUpload>>>;
+
 #[cfg(embedded_cloudflared)]
 const EMBEDDED_CLOUDFLARED_GZ: &[u8] = include_bytes!(env!("WMCP_CLOUDFLARED_GZ"));
 #[cfg(embedded_cloudflared)]
 const EMBEDDED_CLOUDFLARED_SHA256: &str = env!("WMCP_CLOUDFLARED_SHA256");
 
-/// Cloudflare Tunnel 실행 모드를 나타냅니다.
+/// 원격 터널 실행 모드를 나타냅니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TunnelMode {
     Quick,
+    LocalhostRun,
     Named,
 }
 
@@ -322,7 +337,7 @@ impl TunnelManager {
         }
 
         let validated_token = match mode {
-            TunnelMode::Quick => None,
+            TunnelMode::Quick | TunnelMode::LocalhostRun => None,
             TunnelMode::Named => {
                 let raw = named_token.unwrap_or_default().trim().to_owned();
                 if raw.is_empty() || raw.len() > 2048 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -333,11 +348,15 @@ impl TunnelManager {
         };
 
         let normalized_host = match mode {
-            TunnelMode::Quick => None,
+            TunnelMode::Quick | TunnelMode::LocalhostRun => None,
             TunnelMode::Named => normalize_named_hostname(named_hostname.as_deref()),
         };
 
-        let cf_path = resolve_cloudflared_binary()?;
+        let cf_path = if mode == TunnelMode::LocalhostRun {
+            None
+        } else {
+            Some(resolve_cloudflared_binary()?)
+        };
         let launcher = std::env::current_exe()
             .map_err(|e| format!("현재 실행 파일 경로를 확인할 수 없습니다: {e}"))?;
 
@@ -353,12 +372,14 @@ impl TunnelManager {
         let shutdown = Arc::new(AtomicBool::new(false));
         let session: Arc<Mutex<Option<StdioSession>>> = Arc::new(Mutex::new(None));
         let downloads: DownloadStore = Arc::new(Mutex::new(HashMap::new()));
+        let uploads: UploadStore = Arc::new(Mutex::new(HashMap::new()));
 
         let http_thread = {
             let shutdown = Arc::clone(&shutdown);
             let session = Arc::clone(&session);
             let status_ref = Arc::clone(&self.status);
             let downloads = Arc::clone(&downloads);
+            let uploads = Arc::clone(&uploads);
             let aliases = Arc::clone(&self.aliases);
             let token = bearer_token.clone();
             let launcher = launcher.clone();
@@ -372,40 +393,77 @@ impl TunnelManager {
                     session,
                     status_ref,
                     downloads,
+                    uploads,
                     aliases,
                     on_mcp_event,
                 );
             })
         };
 
-        let mut cmd = Command::new(&cf_path);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        match mode {
+        let mut cmd = match mode {
+            TunnelMode::LocalhostRun => {
+                let ssh_bin = if cfg!(windows) { "ssh.exe" } else { "ssh" };
+                let null_hosts = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                let mut c = Command::new(ssh_bin);
+                c.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .args([
+                        "-T",
+                        "-o",
+                        "StrictHostKeyChecking=no",
+                        "-o",
+                        &format!("UserKnownHostsFile={null_hosts}"),
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ServerAliveInterval=30",
+                        "-o",
+                        "ExitOnForwardFailure=yes",
+                        "-R",
+                        &format!("80:127.0.0.1:{}", bind_addr.port()),
+                        "nokey@localhost.run",
+                    ]);
+                c
+            }
             TunnelMode::Quick => {
-                cmd.args([
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--url",
-                    &format!("http://127.0.0.1:{}", bind_addr.port()),
-                ]);
+                let mut c = Command::new(cf_path.as_ref().expect("cloudflared path"));
+                c.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .args([
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--url",
+                        &format!("http://127.0.0.1:{}", bind_addr.port()),
+                    ]);
+                c
             }
             TunnelMode::Named => {
-                // 커맨드라인 노출을 피하기 위해 TUNNEL_TOKEN 환경변수로 전달합니다.
-                cmd.args(["tunnel", "--no-autoupdate", "run"]);
+                let mut c = Command::new(cf_path.as_ref().expect("cloudflared path"));
+                c.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    // 커맨드라인 노출을 피하기 위해 TUNNEL_TOKEN 환경변수로 전달합니다.
+                    .args(["tunnel", "--no-autoupdate", "run"]);
                 if let Some(tok) = validated_token {
-                    cmd.env("TUNNEL_TOKEN", tok);
+                    c.env("TUNNEL_TOKEN", tok);
                 }
+                c
             }
-        }
+        };
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let mut cf = cmd
-            .spawn()
-            .map_err(|e| language::format_text("tun.spawn_cf_err", e))?;
-        let stderr = cf.stderr.take();
+        let mut cf = cmd.spawn().map_err(|e| {
+            if mode == TunnelMode::LocalhostRun {
+                language::format_text("tun.spawn_ssh_err", e)
+            } else {
+                language::format_text("tun.spawn_cf_err", e)
+            }
+        })?;
+        let lhr_stdout = cf.stdout.take();
+        let cf_stderr = cf.stderr.take();
         let cf_child = Arc::new(Mutex::new(Some(cf)));
 
         {
@@ -417,6 +475,7 @@ impl TunnelManager {
             st.bearer_token = Some(bearer_token);
             st.detail = match mode {
                 TunnelMode::Quick => language::text("tun.starting_quick").into(),
+                TunnelMode::LocalhostRun => language::text("tun.starting_lhr").into(),
                 TunnelMode::Named => language::text("tun.starting_named").into(),
             };
         }
@@ -426,7 +485,11 @@ impl TunnelManager {
             let shutdown = Arc::clone(&shutdown);
             let cf_child_ref = Arc::clone(&cf_child);
             thread::spawn(move || {
-                watch_cloudflared_stderr(stderr, mode, normalized_host, status, shutdown, cf_child_ref);
+                if mode == TunnelMode::LocalhostRun {
+                    watch_localhost_run_stdout(lhr_stdout, status, shutdown, cf_child_ref);
+                } else {
+                    watch_cloudflared_stderr(cf_stderr, mode, normalized_host, status, shutdown, cf_child_ref);
+                }
             })
         };
 
@@ -577,10 +640,11 @@ fn file_sha256_hex(path: &Path) -> io::Result<String> {
 
 // 내장된 cloudflared.exe를 비공개 저장소 하위 bin 폴더에 SHA-256 검증 후 1회 추출합니다.
 fn resolve_cloudflared_binary() -> Result<PathBuf, String> {
-    // 같은 폴더에 사용자가 별도로 배치한 cloudflared.exe가 있으면 우선 허용합니다.
+    // 같은 폴더에 사용자가 별도로 배치한 cloudflared 바이너리가 있으면 우선 허용합니다.
+    let bin_name = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let local_cf = dir.join("cloudflared.exe");
+            let local_cf = dir.join(bin_name);
             if local_cf.is_file() {
                 return Ok(local_cf);
             }
@@ -592,7 +656,7 @@ fn resolve_cloudflared_binary() -> Result<PathBuf, String> {
         let bin_dir = profile::storage_dir()?.join("bin");
         fs::create_dir_all(&bin_dir)
             .map_err(|e| format!("내장 cloudflared 폴더를 만들지 못했습니다: {e}"))?;
-        let target = bin_dir.join("cloudflared.exe");
+        let target = bin_dir.join(bin_name);
         if target.is_file() {
             if let Ok(existing) = file_sha256_hex(&target) {
                 if existing == EMBEDDED_CLOUDFLARED_SHA256 {
@@ -626,19 +690,107 @@ fn resolve_cloudflared_binary() -> Result<PathBuf, String> {
             let _ = fs::remove_file(&temp);
             return Err(language::text("tun.sha_mismatch").into());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(0o700));
+        }
         let _ = fs::remove_file(&target);
         fs::rename(&temp, &target)
             .map_err(|e| format!("cloudflared rename failed: {e}"))?;
         Ok(target)
     }
 
-    #[cfg(not(embedded_cloudflared))]
+    #[cfg(all(not(embedded_cloudflared), not(windows)))]
+    {
+        // 내장 바이너리 없이 빌드된 Linux/macOS는 PATH의 cloudflared를 폴백으로 사용합니다.
+        Ok(PathBuf::from("cloudflared"))
+    }
+
+    #[cfg(all(not(embedded_cloudflared), windows))]
     {
         Err(language::text("tun.no_embedded").into())
     }
 }
 
+/// 호스트명의 DNS 등록 여부를 확인합니다.
+fn check_host_dns(url: &str) -> bool {
+    let host = url.trim_start_matches("https://").trim_end_matches('/');
+    (host, 443)
+        .to_socket_addrs()
+        .is_ok_and(|mut it| it.next().is_some())
+}
+
+/// Quick Tunnel 호스트명의 DNS 전파를 최대 약 10초간 확인합니다.
+fn wait_for_quick_tunnel_dns(url: &str, shutdown: &AtomicBool) -> bool {
+    for _ in 0..5 {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        if check_host_dns(url) {
+            return true;
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    false
+}
+
+/// `localhost.run` SSH 출력에서 `https://<id>.lhr.life` 주소를 추출합니다.
+fn extract_lhr_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '|' | '"' | '\'' | ')' | ']' | ','))
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches('/');
+    if candidate.ends_with(".lhr.life") && candidate.len() > "https://.lhr.life".len() {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
+}
+
+/// `localhost.run` SSH 프로세스의 stdout에서 발급된 HTTPS 주소를 실시간 파싱합니다.
+fn watch_localhost_run_stdout(
+    stdout: Option<std::process::ChildStdout>,
+    status: Arc<Mutex<TunnelStatus>>,
+    shutdown: Arc<AtomicBool>,
+    cf_child: Arc<Mutex<Option<Child>>>,
+) {
+    if let Some(out) = stdout {
+        let reader = BufReader::new(out);
+        for line in reader.lines().map_while(Result::ok) {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(url) = extract_lhr_url(&line) {
+                if let Ok(mut st) = status.lock() {
+                    st.phase = "running".into();
+                    st.public_url = Some(format!("{url}/mcp"));
+                    st.detail = language::text("tun.running_lhr").into();
+                }
+            }
+        }
+    }
+    if !shutdown.load(Ordering::Acquire) {
+        let exit_desc = cf_child
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+            .map(|s| format!("{s}"))
+            .unwrap_or_else(|| "exit".into());
+        if let Ok(mut st) = status.lock() {
+            if st.phase != "stopped" {
+                st.phase = "error".into();
+                st.detail = language::format_text("tun.exited", exit_desc);
+            }
+        }
+    }
+}
+
 // cloudflared의 stderr 로그에서 Quick Tunnel URL 또는 Named Tunnel 연결 상태를 실시간 파싱합니다.
+// Quick Tunnel DNS가 미등록 상태면 재시작하지 않고 상태를 'warning'(DNS 미등록)으로 표시하며,
+// 백그라운드에서 DNS 전파를 주기적으로 재확인해 등록되는 즉시 'running'으로 전환합니다.
 fn watch_cloudflared_stderr(
     stderr: Option<std::process::ChildStderr>,
     mode: TunnelMode,
@@ -655,10 +807,39 @@ fn watch_cloudflared_stderr(
             }
             if mode == TunnelMode::Quick {
                 if let Some(url) = extract_trycloudflare_url(&line) {
-                    if let Ok(mut st) = status.lock() {
-                        st.phase = "running".into();
-                        st.public_url = Some(format!("{url}/mcp"));
-                        st.detail = language::text("tun.running_quick").into();
+                    if wait_for_quick_tunnel_dns(&url, &shutdown) {
+                        if let Ok(mut st) = status.lock() {
+                            st.phase = "running".into();
+                            st.public_url = Some(format!("{url}/mcp"));
+                            st.detail = language::text("tun.running_quick").into();
+                        }
+                    } else if !shutdown.load(Ordering::Acquire) {
+                        if let Ok(mut st) = status.lock() {
+                            st.phase = "warning".into();
+                            st.public_url = Some(format!("{url}/mcp"));
+                            st.detail = language::text("tun.dns_unregistered").into();
+                        }
+                        // 백그라운드에서 10초마다 DNS 등록 여부를 재확인해 등록되면 자동으로 'running'으로 전환합니다.
+                        let st_ref = Arc::clone(&status);
+                        let sd_ref = Arc::clone(&shutdown);
+                        let check_url = url.clone();
+                        thread::spawn(move || {
+                            while !sd_ref.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_secs(10));
+                                if sd_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if check_host_dns(&check_url) {
+                                    if let Ok(mut st) = st_ref.lock() {
+                                        if st.phase == "warning" {
+                                            st.phase = "running".into();
+                                            st.detail = language::text("tun.running_quick").into();
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        });
                     }
                 }
             } else if line.contains("Registered tunnel connection") {
@@ -726,6 +907,7 @@ fn run_http_loop(
     session: Arc<Mutex<Option<StdioSession>>>,
     status: Arc<Mutex<TunnelStatus>>,
     downloads: DownloadStore,
+    uploads: UploadStore,
     aliases: Arc<Mutex<HashMap<String, String>>>,
     on_mcp_event: Option<McpEventSink>,
 ) {
@@ -735,8 +917,9 @@ fn run_http_loop(
             break;
         }
         let Ok(mut stream) = incoming else { continue };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        // 헤더 대기 타임아웃은 짧게(10초) 두어 유휴 풀링 연결이 워커 슬롯을 오래 점유하지 않게 합니다.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
         if active_workers.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_WORKERS {
             active_workers.fetch_sub(1, Ordering::Release);
             let _ = write_http_response(
@@ -747,15 +930,23 @@ fn run_http_loop(
             );
             continue;
         }
+        struct WorkerGuard(Arc<AtomicUsize>);
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
         let expected_token = expected_token.clone();
         let launcher = launcher.clone();
         let session = Arc::clone(&session);
         let status = Arc::clone(&status);
         let downloads = Arc::clone(&downloads);
+        let uploads = Arc::clone(&uploads);
         let aliases = Arc::clone(&aliases);
         let on_mcp_event = on_mcp_event.clone();
         let workers = Arc::clone(&active_workers);
         thread::spawn(move || {
+            let _guard = WorkerGuard(workers);
             handle_http_connection(
                 stream,
                 &expected_token,
@@ -763,10 +954,10 @@ fn run_http_loop(
                 &session,
                 &status,
                 &downloads,
+                &uploads,
                 &aliases,
                 on_mcp_event.as_ref(),
             );
-            workers.fetch_sub(1, Ordering::Release);
         });
     }
 }
@@ -1112,6 +1303,203 @@ fn cleanup_stale_downloads(dl_dir: &Path) {
     }
 }
 
+/// `workspace_upload(delivery="url")` 요청에 대해 10분 만료·최대 1 GiB 스트리밍 업로드 URL을 발급합니다.
+/// 반드시 승인·활성화된 `rw` 워크스페이스와 안전한 상대 경로만 허용합니다.
+fn build_url_upload_rpc_reply(
+    req: &serde_json::Value,
+    status: &Arc<Mutex<TunnelStatus>>,
+    uploads: &UploadStore,
+) -> Option<String> {
+    let id = req.get("id")?.clone();
+    let args = req.pointer("/params/arguments");
+    let ws_id = args.and_then(|a| a.get("workspace_id")).and_then(|v| v.as_str());
+    let rel_path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mode_str = args.and_then(|a| a.get("mode")).and_then(|v| v.as_str()).unwrap_or("create");
+    let outcome: Result<serde_json::Value, String> = (|| {
+        let replace = match mode_str {
+            "create" => false,
+            "replace" => true,
+            _ => return Err("Set 'mode' to 'create' or 'replace'.".into()),
+        };
+        if rel_path.is_empty() || rel_path.len() > 4095 || !rel_path.split('/').all(is_safe_archive_component) {
+            return Err("invalid upload path".into());
+        }
+        let p = profile::load()?;
+        if !p.enabled {
+            return Err("workspace access is currently disabled".into());
+        }
+        let ws = match ws_id {
+            Some(wid) => p
+                .workspaces
+                .iter()
+                .find(|w| w.id == wid && w.active)
+                .ok_or_else(|| "unknown or disabled workspace_id".to_owned())?,
+            None => p
+                .workspaces
+                .iter()
+                .find(|w| w.active)
+                .ok_or_else(|| "no active workspace".to_owned())?,
+        };
+        if ws.mode != Mode::Rw {
+            return Err("The selected workspace is read-only.".into());
+        }
+        let dst = ws.path.join(rel_path);
+        let parent = dst.parent().ok_or_else(|| "invalid parent directory".to_owned())?;
+        let pmeta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("destination parent directory does not exist: {e}"))?;
+        if !pmeta.is_dir() || pmeta.file_type().is_symlink() {
+            return Err("destination parent must be a real directory".into());
+        }
+        if !replace && dst.exists() {
+            return Err("create requires a new filename; entry already exists".into());
+        }
+        if replace {
+            if let Ok(m) = fs::symlink_metadata(&dst) {
+                if !m.is_file() || m.file_type().is_symlink() {
+                    return Err("cannot replace non-regular file or symlink".into());
+                }
+            }
+        }
+        let token = profile::new_id()?;
+        if let Ok(mut map) = uploads.lock() {
+            let now = Instant::now();
+            map.retain(|_, v| v.expires_at > now);
+            while map.len() >= MAX_PENDING_UPLOADS {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            map.insert(
+                token.clone(),
+                PendingUpload {
+                    workspace_id: ws.id.clone(),
+                    workspace_path: ws.path.clone(),
+                    rel_path: rel_path.to_owned(),
+                    replace,
+                    alias: ws.alias.clone(),
+                    expires_at: now + Duration::from_secs(DOWNLOAD_TTL_SECS),
+                },
+            );
+        }
+        let base_url = status
+            .lock()
+            .ok()
+            .and_then(|st| st.public_url.clone().or_else(|| st.local_url.clone()))
+            .unwrap_or_default();
+        let base_origin = base_url.strip_suffix("/mcp").unwrap_or(&base_url);
+        let upload_url = format!("{base_origin}/upload/{token}");
+        Ok(serde_json::json!({
+            "delivery": "url",
+            "uploadUrl": upload_url,
+            "method": "PUT",
+            "maxBytes": MAX_DISK_UPLOAD_BYTES,
+            "expiresInSeconds": DOWNLOAD_TTL_SECS,
+            "mode": mode_str,
+            "path": rel_path,
+            "authNote": "Send raw file bytes via HTTP PUT (or POST) with the same Authorization: Bearer header and Content-Length."
+        }))
+    })();
+    let rpc = match outcome {
+        Ok(val) => {
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":val.to_string()}],"isError":false}})
+        }
+        Err(err) => {
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":err}],"isError":true}})
+        }
+    };
+    serde_json::to_string(&rpc).ok()
+}
+
+/// HTTP `PUT/POST /upload/<token>` 본문을 64 KiB 청크로 임시 스테이징 파일에 스트리밍한 뒤 원자적으로 교체합니다.
+fn stream_http_upload(
+    stream: &mut TcpStream,
+    content_length: u64,
+    ticket: &PendingUpload,
+) -> Result<(u64, String), String> {
+    if content_length > MAX_DISK_UPLOAD_BYTES {
+        return Err("upload exceeds 1 GiB limit".into());
+    }
+    // 커밋 직전에도 프로필이 여전히 활성화·rw 상태인지 재확인합니다.
+    let p = profile::load()?;
+    if !p.enabled
+        || !p
+            .workspaces
+            .iter()
+            .any(|w| w.id == ticket.workspace_id && w.active && w.mode == Mode::Rw)
+    {
+        return Err("workspace write access was revoked".into());
+    }
+    let dst = ticket.workspace_path.join(&ticket.rel_path);
+    let parent = dst.parent().ok_or_else(|| "invalid destination parent".to_owned())?;
+    let pmeta = fs::symlink_metadata(parent).map_err(|e| format!("parent missing: {e}"))?;
+    if !pmeta.is_dir() || pmeta.file_type().is_symlink() {
+        return Err("destination parent is not a real directory".into());
+    }
+    if !ticket.replace && dst.exists() {
+        return Err("destination already exists".into());
+    }
+    let stage_name = format!(".workspace-mcp-stage-{}", profile::new_id()?);
+    let stage_path = parent.join(&stage_name);
+    let mut stage_file = File::create(&stage_path).map_err(|e| format!("cannot create staging file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = content_length;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        match stream.read(&mut buf[..want]) {
+            Ok(0) => {
+                drop(stage_file);
+                let _ = fs::remove_file(&stage_path);
+                return Err("unexpected EOF before Content-Length completed".into());
+            }
+            Ok(n) => {
+                if let Err(e) = stage_file.write_all(&buf[..n]) {
+                    drop(stage_file);
+                    let _ = fs::remove_file(&stage_path);
+                    return Err(format!("staging write failed: {e}"));
+                }
+                hasher.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            Err(e) => {
+                drop(stage_file);
+                let _ = fs::remove_file(&stage_path);
+                return Err(format!("upload read failed: {e}"));
+            }
+        }
+    }
+    if let Err(e) = stage_file.sync_all() {
+        drop(stage_file);
+        let _ = fs::remove_file(&stage_path);
+        return Err(format!("staging flush failed: {e}"));
+    }
+    drop(stage_file);
+
+    if ticket.replace {
+        if let Ok(m) = fs::symlink_metadata(&dst) {
+            if !m.is_file() || m.file_type().is_symlink() {
+                let _ = fs::remove_file(&stage_path);
+                return Err("refusing to replace non-regular target".into());
+            }
+            let _ = fs::remove_file(&dst);
+        }
+    } else if dst.exists() {
+        let _ = fs::remove_file(&stage_path);
+        return Err("destination already exists".into());
+    }
+    if let Err(e) = fs::rename(&stage_path, &dst) {
+        let _ = fs::remove_file(&stage_path);
+        return Err(format!("atomic commit failed: {e}"));
+    }
+    Ok((content_length, bytes_to_hex(&hasher.finalize())))
+}
+
 /// 디스크에 저장된 `.tar.gz` 파일을 64 KiB 청크로 스트리밍 전송합니다(RAM 점유 < 128 KB).
 fn stream_http_file_response(
     stream: &mut TcpStream,
@@ -1220,6 +1608,7 @@ fn record_selective_mcp_event(
                 tool,
                 "workspace_write"
                     | "workspace_patch"
+                    | "workspace_upload"
                     | "workspace_mkdir"
                     | "workspace_move"
                     | "workspace_trash"
@@ -1238,6 +1627,7 @@ fn record_selective_mcp_event(
             let kind = match tool {
                 "workspace_write" => "write",
                 "workspace_patch" => "patch",
+                "workspace_upload" => "upload",
                 "workspace_mkdir" => "mkdir",
                 "workspace_move" => "move",
                 "workspace_trash" => "trash",
@@ -1296,7 +1686,7 @@ fn record_selective_mcp_event(
     }
 }
 
-// 단일 HTTP/1.1 요청을 파싱하고 Bearer 인증 후 MCP JSON-RPC 또는 1회용 다운로드를 처리합니다.
+// 단일 HTTP/1.1 요청을 파싱하고 Bearer 인증 후 MCP JSON-RPC, 다운로드, 대용량 업로드를 처리합니다.
 #[allow(clippy::too_many_arguments)]
 fn handle_http_connection(
     mut stream: TcpStream,
@@ -1305,13 +1695,21 @@ fn handle_http_connection(
     session: &Arc<Mutex<Option<StdioSession>>>,
     status: &Arc<Mutex<TunnelStatus>>,
     downloads: &DownloadStore,
+    uploads: &UploadStore,
     aliases: &Arc<Mutex<HashMap<String, String>>>,
     on_mcp_event: Option<&McpEventSink>,
 ) {
-    let Ok((method, path, auth_header, body)) = read_http_request(&mut stream) else {
-        let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"invalid request"}"#);
-        return;
+    let (method, path, auth_header, content_length) = match read_http_head(&mut stream) {
+        Ok(head) => head,
+        // cloudflared 유휴 풀링 소켓이 바이트 없이 닫히거나 타임아웃된 경우 조용히 종료합니다.
+        Err(ref e) if e == "idle eof" => return,
+        Err(_) => {
+            let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"invalid request"}"#);
+            return;
+        }
     };
+    // 유효한 요청 헤더 수신 후에는 대용량 스트리밍을 위해 읽기 타임아웃을 120초로 확장합니다.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
 
     if method == "OPTIONS" {
         let _ = write_http_response(&mut stream, "204 No Content", "text/plain", "");
@@ -1324,7 +1722,8 @@ fn handle_http_connection(
     }
 
     let is_download = path.starts_with("/download/");
-    if path != "/mcp" && !is_download {
+    let is_upload = path.starts_with("/upload/");
+    if path != "/mcp" && !is_download && !is_upload {
         let _ = write_http_response(&mut stream, "404 Not Found", "application/json", r#"{"error":"use /mcp endpoint"}"#);
         return;
     }
@@ -1343,6 +1742,62 @@ fn handle_http_connection(
             "application/json",
             r#"{"error":"missing or invalid Bearer token"}"#,
         );
+        return;
+    }
+
+    if is_upload {
+        if method != "PUT" && method != "POST" {
+            let _ = write_http_response(&mut stream, "405 Method Not Allowed", "application/json", r#"{"error":"PUT or POST required"}"#);
+            return;
+        }
+        let token = path.trim_start_matches("/upload/");
+        let ticket = uploads.lock().ok().and_then(|mut map| {
+            let now = Instant::now();
+            map.retain(|_, v| v.expires_at > now);
+            map.get(token).cloned()
+        });
+        let Some(ticket) = ticket else {
+            let _ = write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                r#"{"error":"upload token expired or invalid"}"#,
+            );
+            return;
+        };
+        match stream_http_upload(&mut stream, content_length, &ticket) {
+            Ok((bytes, sha256)) => {
+                if let Ok(mut map) = uploads.lock() {
+                    map.remove(token);
+                }
+                if let Some(sink) = on_mcp_event {
+                    sink(
+                        "upload",
+                        format!("[{}] {} ({bytes} B)", ticket.alias, ticket.rel_path),
+                        true,
+                    );
+                }
+                let ok_body = serde_json::json!({
+                    "ok": true,
+                    "path": ticket.rel_path,
+                    "bytes": bytes,
+                    "sha256": sha256
+                })
+                .to_string();
+                let _ = write_http_response(&mut stream, "200 OK", "application/json", &ok_body);
+            }
+            Err(err) => {
+                if let Some(sink) = on_mcp_event {
+                    sink(
+                        "upload",
+                        format!("[{}] {} · {}", ticket.alias, ticket.rel_path, sanitize_log_text(&err, 80)),
+                        false,
+                    );
+                }
+                let err_body = serde_json::json!({"error": err}).to_string();
+                let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", &err_body);
+            }
+        }
         return;
     }
 
@@ -1420,6 +1875,16 @@ fn handle_http_connection(
         return;
     }
 
+    if content_length > MAX_HTTP_BODY_BYTES as u64 {
+        let _ = write_http_response(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"body too large"}"#);
+        return;
+    }
+    let mut body = vec![0u8; content_length as usize];
+    if content_length > 0 && stream.read_exact(&mut body).is_err() {
+        let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"incomplete body"}"#);
+        return;
+    }
+
     let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body) else {
         let _ = write_http_response(
             &mut stream,
@@ -1438,6 +1903,19 @@ fn handle_http_connection(
     // delivery == "url" 요청은 샌드박스 파이프를 거치지 않고 디스크 스트리밍(최대 1 GiB)으로 즉시 처리합니다.
     if is_archive_call && archive_delivery == "url" {
         if let Some(reply) = build_url_archive_rpc_reply(&json_val, status, downloads) {
+            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&reply));
+            let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
+            return;
+        }
+    }
+    let is_upload_call = json_val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_upload");
+    let upload_delivery = json_val
+        .pointer("/params/arguments/delivery")
+        .and_then(|v| v.as_str())
+        .unwrap_or("url");
+    if is_upload_call && upload_delivery == "url" {
+        if let Some(reply) = build_url_upload_rpc_reply(&json_val, status, uploads) {
             record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&reply));
             let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
             return;
@@ -1505,18 +1983,24 @@ fn handle_http_connection(
     }
 }
 
-// HTTP/1.1 요청 라인, 헤더(Authorization/Content-Length) 및 본문을 크기 제한 내에서 읽습니다.
-fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Option<String>, Vec<u8>), String> {
+// HTTP/1.1 요청 라인과 헤더(Authorization/Content-Length)만 크기 제한 내에서 읽습니다.
+// 본문은 라우트에 따라 /mcp(최대 4 MiB) 또는 /upload(최대 1 GiB 스트리밍)에서 별도로 소비합니다.
+fn read_http_head(stream: &mut TcpStream) -> Result<(String, String, Option<String>, u64), String> {
     let mut header_buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     while !header_buf.ends_with(b"\r\n\r\n") {
         if header_buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err("header too large".into());
         }
-        let n = stream.read(&mut byte).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("unexpected eof".into());
-        }
+        let _n = match stream.read(&mut byte) {
+            Ok(0) if header_buf.is_empty() => return Err("idle eof".into()),
+            Ok(0) => return Err("unexpected eof".into()),
+            Ok(n) => n,
+            Err(e) if header_buf.is_empty() && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                return Err("idle eof".into());
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         header_buf.push(byte[0]);
     }
     let header_str = std::str::from_utf8(&header_buf).map_err(|_| "non-utf8 header".to_owned())?;
@@ -1527,7 +2011,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Option<S
     let raw_target = parts.next().ok_or("missing path")?;
     let path = raw_target.split('?').next().unwrap_or(raw_target).to_owned();
 
-    let mut content_length = 0usize;
+    let mut content_length = 0u64;
     let mut auth_header = None;
     for line in lines {
         if line.is_empty() {
@@ -1535,21 +2019,13 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Option<S
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().map_err(|_| "invalid content-length")?;
-                if content_length > MAX_HTTP_BODY_BYTES {
-                    return Err("body too large".into());
-                }
+                content_length = v.trim().parse::<u64>().map_err(|_| "invalid content-length")?;
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(v.trim().to_owned());
             }
         }
     }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        stream.read_exact(&mut body).map_err(|e| e.to_string())?;
-    }
-    Ok((method, path, auth_header, body))
+    Ok((method, path, auth_header, content_length))
 }
 
 // CORS 헤더를 포함한 HTTP/1.1 응답을 전송합니다.
@@ -1565,7 +2041,7 @@ fn write_http_response(
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id\r\n\
-         Access-Control-Allow-Methods: POST, GET, DELETE, OPTIONS\r\n\
+         Access-Control-Allow-Methods: POST, PUT, GET, DELETE, OPTIONS\r\n\
          Connection: close\r\n\r\n{}",
         body.len(),
         body
@@ -1584,6 +2060,10 @@ mod tests {
         assert_eq!(
             extract_trycloudflare_url(line).as_deref(),
             Some("https://bright-fox-1234.trycloudflare.com")
+        );
+        assert_eq!(
+            extract_lhr_url("edab87041c9747.app.lhr.life tunneled with tls termination, https://edab87041c9747.app.lhr.life").as_deref(),
+            Some("https://edab87041c9747.app.lhr.life")
         );
         assert_eq!(extract_trycloudflare_url("https://example.com"), None);
         assert_eq!(

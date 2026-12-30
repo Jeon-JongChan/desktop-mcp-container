@@ -297,5 +297,12 @@
   "trash.emptyBtn": "ゴミ箱を空にする",
   "trash.close": "閉じる",
   "trash.restored": "ファイルを復元しました: {path}",
-  "trash.emptied": "ゴミ箱のファイル {n} 件を削除しました。"
+  "trash.emptied": "ゴミ箱のファイル {n} 件を削除しました。",
+  "log.mcpUpload": "ファイルアップロード",
+  "conn.modeLhr": "localhost.run（無料・登録不要・内蔵SSHバックアップトンネル）",
+  "tun.warning": "DNS未登録",
+  "tun.starting_lhr": "localhost.run SSHトンネルURLを取得中...",
+  "tun.running_lhr": "localhost.run トンネルが接続されました。再起動ごとに新しいURLが発行されます。",
+  "tun.dns_unregistered": "Cloudflare 一時DNSがまだ登録されていません(NXDOMAIN)。しばらく待つか localhost.run モードに切り替えてください。",
+  "tun.spawn_ssh_err": "SSHクライアント(ssh)を起動できませんでした: {0}"
 }

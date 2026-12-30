@@ -297,5 +297,12 @@
   "trash.emptyBtn": "清空回收站",
   "trash.close": "关闭",
   "trash.restored": "已恢复文件：{path}",
-  "trash.emptied": "已清空 {n} 个回收站文件。"
+  "trash.emptied": "已清空 {n} 个回收站文件。",
+  "log.mcpUpload": "文件上传",
+  "conn.modeLhr": "localhost.run（免费 · 无需注册 · 系统自带 SSH 备用隧道）",
+  "tun.warning": "DNS 未生效",
+  "tun.starting_lhr": "正在获取 localhost.run SSH 隧道地址...",
+  "tun.running_lhr": "localhost.run 隧道已连接，每次重启都会分配新地址。",
+  "tun.dns_unregistered": "Cloudflare 临时 DNS 尚未注册（NXDOMAIN）。请稍候或切换为 localhost.run 模式。",
+  "tun.spawn_ssh_err": "无法启动系统 SSH 客户端（ssh）：{0}"
 }

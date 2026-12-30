@@ -297,5 +297,12 @@
   "trash.emptyBtn": "Vaciar papelera",
   "trash.close": "Cerrar",
   "trash.restored": "Archivo restaurado: {path}",
-  "trash.emptied": "Se eliminaron {n} archivo(s) de la papelera."
+  "trash.emptied": "Se eliminaron {n} archivo(s) de la papelera.",
+  "log.mcpUpload": "Archivo subido",
+  "conn.modeLhr": "localhost.run (Gratis · Sin registro · Túnel SSH integrado)",
+  "tun.warning": "DNS pendiente",
+  "tun.starting_lhr": "Solicitando URL del túnel SSH de localhost.run...",
+  "tun.running_lhr": "Túnel localhost.run conectado. Se genera una nueva URL en cada inicio.",
+  "tun.dns_unregistered": "El DNS temporal de Cloudflare aún no está registrado (NXDOMAIN). Espera un momento o cambia al modo localhost.run.",
+  "tun.spawn_ssh_err": "No se pudo iniciar el cliente SSH del sistema (ssh): {0}"
 }

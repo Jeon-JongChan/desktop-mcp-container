@@ -81,6 +81,39 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+/// 표준 Base64 문자열을 바이트 배열로 디코딩합니다(`workspace_upload` inline용).
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or("invalid base64 char")?;
+        let b = val(chunk[1]).ok_or("invalid base64 char")?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or("invalid base64 char")?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).ok_or("invalid base64 char")?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn text_arg<'a>(args: &'a Object, field: &str) -> Result<&'a str, String> {
     args.get(field)
         .and_then(Value::as_str)
@@ -143,11 +176,12 @@ enum Tool {
     Read,
     Write,
     Patch,
+    Upload,
     Mkdir,
     Move,
     Trash,
 }
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
     Tool::Catalog,
     Tool::List,
     Tool::Tree,
@@ -156,6 +190,7 @@ const TOOLS: [Tool; 11] = [
     Tool::Read,
     Tool::Write,
     Tool::Patch,
+    Tool::Upload,
     Tool::Mkdir,
     Tool::Move,
     Tool::Trash,
@@ -173,6 +208,7 @@ impl Tool {
             Self::Read => "workspace_read",
             Self::Write => "workspace_write",
             Self::Patch => "workspace_patch",
+            Self::Upload => "workspace_upload",
             Self::Mkdir => "workspace_mkdir",
             Self::Move => "workspace_move",
             Self::Trash => "workspace_trash",
@@ -183,7 +219,9 @@ impl Tool {
     fn enabled(self, access: Access<'_>) -> bool {
         match self {
             Self::Catalog => access.profile(),
-            Self::Write | Self::Patch | Self::Mkdir | Self::Move | Self::Trash => access.writable(),
+            Self::Write | Self::Patch | Self::Upload | Self::Mkdir | Self::Move | Self::Trash => {
+                access.writable()
+            }
             _ => true,
         }
     }
@@ -192,7 +230,7 @@ impl Tool {
     fn is_mutating(self) -> bool {
         matches!(
             self,
-            Self::Write | Self::Patch | Self::Mkdir | Self::Move | Self::Trash
+            Self::Write | Self::Patch | Self::Upload | Self::Mkdir | Self::Move | Self::Trash
         )
     }
 
@@ -244,6 +282,13 @@ impl Tool {
                        "old_text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Exact snippet to replace (must occur exactly once)."},
                        "new_text":{"type":"string","maxLength":MAX_TEXT_BYTES,"description":"Replacement text."}}),
                 vec!["path","old_text","new_text"]),
+            Self::Upload => (
+                "Upload a binary or large file into an RW workspace. Use delivery='url' (default on remote tunnels) to get a 10-minute HTTPS PUT/POST upload URL supporting up to 1 GiB streaming, or delivery='inline' with 'base64' for files up to 2 MiB.",
+                json!({"path":path,
+                       "mode":{"type":"string","enum":["create","replace"],"default":"create","description":"create refuses overwriting an existing file; replace overwrites an existing file."},
+                       "delivery":{"type":"string","enum":["url","inline"],"default":"url","description":"'url' issues a streaming HTTPS upload URL (up to 1 GiB); 'inline' writes base64 bytes directly (up to 2 MiB)."},
+                       "base64":{"type":"string","description":"Required only when delivery='inline'; base64-encoded file bytes (decoded <= 2 MiB)."}}),
+                vec!["path"]),
             Self::Mkdir => (
                 "Create a new subdirectory (including missing parent directories) inside an RW workspace.",
                 json!({"path":path}),
@@ -289,6 +334,8 @@ impl Tool {
             (Self::Write, false) => &["path", "content", "mode"],
             (Self::Patch, true) => &["workspace_id", "path", "old_text", "new_text"],
             (Self::Patch, false) => &["path", "old_text", "new_text"],
+            (Self::Upload, true) => &["workspace_id", "path", "mode", "delivery", "base64"],
+            (Self::Upload, false) => &["path", "mode", "delivery", "base64"],
             (Self::Read, true) => &["workspace_id", "path", "start_line", "end_line"],
             (Self::Read, false) => &["path", "start_line", "end_line"],
             (Self::Move, true) => &["workspace_id", "from", "to"],
@@ -436,6 +483,37 @@ impl Tool {
                 limits.writes += 1;
                 limits.written_bytes += new_text.len();
                 Ok(msg)
+            }
+            Self::Upload => {
+                let replace = match args.get("mode").and_then(Value::as_str).unwrap_or("create") {
+                    "create" => false,
+                    "replace" => true,
+                    _ => return Err("Set 'mode' to 'create' or 'replace'.".into()),
+                };
+                let delivery = args
+                    .get("delivery")
+                    .and_then(Value::as_str)
+                    .unwrap_or("url");
+                if delivery == "url" {
+                    return Err(
+                        "delivery='url' requires a remote HTTP tunnel; on local stdio use delivery='inline' with 'base64' (<= 2 MiB).".into(),
+                    );
+                }
+                if delivery != "inline" {
+                    return Err("'delivery' must be 'url' or 'inline'.".into());
+                }
+                let b64 = text_arg(args, "base64")?;
+                let raw = decode_base64(b64)?;
+                if limits.writes >= MAX_SESSION_WRITES {
+                    return Err("Session write budget exceeded (64 successful mutations).".into());
+                }
+                fs.write_binary(path, &raw, replace)?;
+                limits.writes += 1;
+                Ok(format!(
+                    "Binary file {} ({} bytes).",
+                    if replace { "replaced" } else { "created" },
+                    raw.len()
+                ))
             }
             Self::Mkdir => {
                 if limits.writes >= MAX_SESSION_WRITES {

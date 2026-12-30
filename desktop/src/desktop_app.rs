@@ -618,9 +618,12 @@ pub fn run() {
                         tray_notified: AtomicBool::new(false),
                     });
                     setup_tray(app)?;
-                    // 사용자가 Quick Tunnel 자동 시작을 켜둔 경우, 활성 폴더가 있으면 백그라운드에서 즉시 연결 허용 및 터널 시작
+                    // 사용자가 자동 시작을 켜둔 경우(Quick 또는 localhost.run), 활성 폴더가 있으면 백그라운드에서 즉시 연결 허용 및 터널 시작
                     let prefs = remote_tunnel::load_prefs();
-                    if prefs.auto_start && prefs.mode == TunnelMode::Quick {
+                    if prefs.auto_start
+                        && matches!(prefs.mode, TunnelMode::Quick | TunnelMode::LocalhostRun)
+                    {
+                        let auto_mode = prefs.mode;
                         let handle = app.handle().clone();
                         std::thread::spawn(move || {
                             if let Ok(c) = context(&handle) {
@@ -632,7 +635,7 @@ pub fn run() {
                                             let sink = c.controller.mcp_event_sink();
                                             let _ = c.tunnel.start(
                                                 armed.runtime.enabled,
-                                                TunnelMode::Quick,
+                                                auto_mode,
                                                 None,
                                                 None,
                                                 Some(sink),

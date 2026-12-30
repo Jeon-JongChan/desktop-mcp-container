@@ -55,6 +55,7 @@
     move: "log.mcpMove",
     trash: "log.mcpTrash",
     download: "log.mcpDownload",
+    upload: "log.mcpUpload",
     error: "log.mcpError",
   }[kind] || "log.mcpError");
   const safeEvents = (s) => s ? s.events.slice(0, 128).map((e) => ({
@@ -250,9 +251,9 @@
   }
   function renderTunnel() {
     const phase = tState?.phase || "stopped";
-    const active = phase === "starting" || phase === "running";
+    const active = phase === "starting" || phase === "running" || phase === "warning";
     const armed = isFresh() && !!s?.runtime?.enabled && !s?.dirty;
-    const badgeCss = { stopped: "gray", starting: "amber", running: "rw", error: "amber" }[phase] || "gray";
+    const badgeCss = { stopped: "gray", starting: "amber", running: "rw", warning: "amber", error: "amber" }[phase] || "gray";
     $("tunnel-badge").className = "badge " + badgeCss;
     setText("tunnel-badge", t("tun." + phase));
     setText("tunnel-detail", tState?.detail || t("conn.remoteDefaultDetail"));
@@ -609,7 +610,7 @@
       if (p) {
         $("pref-keep-awake").checked = p.keepAwake !== false;
         $("pref-auto-start").checked = !!p.autoStart;
-        if (p.mode === "quick" || p.mode === "named") $("tunnel-mode").value = p.mode;
+        if (p.mode === "quick" || p.mode === "localhostrun" || p.mode === "named") $("tunnel-mode").value = p.mode;
         if (typeof p.namedHostname === "string") $("tunnel-hostname").value = p.namedHostname;
         renderTunnel();
       }
@@ -623,7 +624,7 @@
         prefs: {
           autoStart: $("pref-auto-start").checked,
           keepAwake: $("pref-keep-awake").checked,
-          mode: $("tunnel-mode").value === "named" ? "named" : "quick",
+          mode: ["quick", "localhostrun", "named"].includes($("tunnel-mode").value) ? $("tunnel-mode").value : "quick",
           namedHostname: $("tunnel-hostname").value.trim(),
         },
       });

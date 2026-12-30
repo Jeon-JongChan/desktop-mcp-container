@@ -155,20 +155,25 @@ struct PendingArchiveApply {
     format: String, // "zip" | "tar.gz"
     dry_run: bool,
     expected_hashes: HashMap<String, String>,
+    expected_post_hashes: HashMap<String, String>,
     idempotency_key: Option<String>,
     expires_at: Instant,
 }
 type ArchiveApplyStore = Arc<Mutex<HashMap<String, PendingArchiveApply>>>;
 
-/// 비동기/장기 아카이브 일괄 적용 작업의 진행 상태와 취소 플래그를 보관합니다.
+/// 비동기/장기 아카이브 일괄 적용 작업의 단계·진행률·바이트 수·취소 플래그를 보관합니다.
 #[derive(Clone)]
 struct ApplyJob {
     job_id: String,
     batch_id: Option<String>,
     status: String, // "running" | "completed" | "failed" | "cancelled" | "conflict"
+    phase: String,  // "parsing" | "preflight" | "applying" | "verifying" | "rolling_back" | "done"
     dry_run: bool,
     applied: usize,
     total: usize,
+    applied_bytes: u64,
+    total_bytes: u64,
+    started_at: Instant,
     conflicts: Vec<String>,
     error: Option<String>,
     cancel: Arc<AtomicBool>,
@@ -1055,6 +1060,7 @@ fn build_disk_archive(
     workspace_id: Option<&str>,
     rel_path: &str,
     selected_paths: Option<&[String]>,
+    include_ignored: bool,
     downloads: &DownloadStore,
 ) -> Result<DiskArchiveMeta, String> {
     let p = profile::load()?;
@@ -1146,6 +1152,7 @@ fn build_disk_archive(
             &target_root,
             "",
             0,
+            include_ignored,
             &mut encoder,
             &mut buf,
             &mut files,
@@ -1329,10 +1336,12 @@ fn is_ignored_archive_dir(name: &str) -> bool {
 }
 
 /// 디스크 스트리밍으로 디렉터리를 재귀 순회하며 POSIX ustar 엔트리를 기록합니다(심볼릭 링크 차단).
+#[allow(clippy::too_many_arguments)]
 fn walk_disk_archive(
     dir: &Path,
     prefix: &str,
     depth: usize,
+    include_ignored: bool,
     out: &mut impl Write,
     buf: &mut [u8],
     files: &mut usize,
@@ -1364,10 +1373,12 @@ fn walk_disk_archive(
             format!("{prefix}/{name}")
         };
         if meta.is_dir() {
-            if is_ignored_archive_dir(&name) {
+            if matches!(name.as_str(), ".git" | ".mcp-trash")
+                || (!include_ignored && is_ignored_archive_dir(&name))
+            {
                 continue;
             }
-            walk_disk_archive(&path, &rel, depth + 1, out, buf, files, raw_bytes)?;
+            walk_disk_archive(&path, &rel, depth + 1, include_ignored, out, buf, files, raw_bytes)?;
         } else if meta.is_file() {
             let len = meta.len();
             if *files >= MAX_DISK_ARCHIVE_FILES || *raw_bytes + len > MAX_DISK_ARCHIVE_RAW_BYTES {
@@ -1449,7 +1460,11 @@ fn build_url_archive_rpc_reply(
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect()
         });
-    let outcome = match build_disk_archive(ws_id, path, selected_paths.as_deref(), downloads) {
+    let include_ignored = args
+        .and_then(|a| a.get("include_ignored"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let outcome = match build_disk_archive(ws_id, path, selected_paths.as_deref(), include_ignored, downloads) {
         Ok(meta) => {
             let base_url = status
                 .lock()
@@ -1864,6 +1879,22 @@ fn build_apply_archive_rpc_reply(
                 expected_hashes.insert(norm, s.trim().to_ascii_lowercase());
             }
         }
+        let mut expected_post_hashes = HashMap::new();
+        if let Some(obj) = args.and_then(|a| a.get("expected_post_hashes")).and_then(|v| v.as_object()) {
+            if obj.len() > MAX_APPLY_ARCHIVE_FILES {
+                return Err("expected_post_hashes exceeds 5,000 entries".into());
+            }
+            for (k, v) in obj {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("expected_post_hashes['{k}'] must be a string"))?;
+                let norm = k.trim().trim_matches('/').replace('\\', "/");
+                if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
+                    return Err(format!("invalid path in expected_post_hashes: '{k}'"));
+                }
+                expected_post_hashes.insert(norm, s.trim().to_ascii_lowercase());
+            }
+        }
         let p = profile::load()?;
         if !p.enabled {
             return Err("workspace access is currently disabled".into());
@@ -1907,6 +1938,7 @@ fn build_apply_archive_rpc_reply(
                     format: format.to_owned(),
                     dry_run,
                     expected_hashes,
+                    expected_post_hashes,
                     idempotency_key: idem_key,
                     expires_at: now + Duration::from_secs(DOWNLOAD_TTL_SECS),
                 },
@@ -1967,11 +1999,15 @@ fn build_job_status_rpc_reply(req: &serde_json::Value, jobs: &JobStore) -> Optio
         Ok(serde_json::json!({
             "jobId": job.job_id,
             "status": job.status,
+            "phase": job.phase,
             "cancelRequested": job.cancel.load(Ordering::Acquire),
             "dryRun": job.dry_run,
             "batchId": job.batch_id,
             "applied": job.applied,
             "total": job.total,
+            "appliedBytes": job.applied_bytes,
+            "totalBytes": job.total_bytes,
+            "elapsedMs": job.started_at.elapsed().as_millis() as u64,
             "conflicts": job.conflicts,
             "error": job.error,
             "result": job.result
@@ -2164,7 +2200,7 @@ fn parse_tar_gz_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String
     Ok(entries)
 }
 
-/// 호스트 워크스페이스에 아카이브 엔트리를 2-Phase(충돌 사전 검사 → `.mcp-trash/batch-<id>/` 백업 → 반영 → 실패/취소 시 자동 원복)로 적용합니다.
+/// 호스트 워크스페이스에 아카이브 엔트리를 2-Phase(충돌 사전 검사 → `.mcp-trash/batch-<id>/` 백업 → 반영 → 사후 해시 검증 → 실패/취소 시 자동 원복)로 적용합니다.
 fn execute_archive_apply(
     archive_path: &Path,
     ticket: &PendingArchiveApply,
@@ -2173,15 +2209,40 @@ fn execute_archive_apply(
     jobs: &JobStore,
     idempotency: &IdempotencyStore,
 ) -> Result<serde_json::Value, String> {
+    execute_archive_apply_core(archive_path, ticket, job_id, cancel, jobs, idempotency, true)
+}
+
+/// 아카이브 일괄 적용 핵심 엔진입니다(`verify_profile=false`는 단위·회귀 테스트 전용).
+fn execute_archive_apply_core(
+    archive_path: &Path,
+    ticket: &PendingArchiveApply,
+    job_id: &str,
+    cancel: &Arc<AtomicBool>,
+    jobs: &JobStore,
+    idempotency: &IdempotencyStore,
+    verify_profile: bool,
+) -> Result<serde_json::Value, String> {
+    if let Some(ref key) = ticket.idempotency_key {
+        if let Ok(cache) = idempotency.lock() {
+            if let Some(cached) = cache.get(key) {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    let started = Instant::now();
     let entries = if ticket.format == "zip" {
         parse_zip_entries(archive_path)?
     } else {
         parse_tar_gz_entries(archive_path)?
     };
     let total = entries.len();
+    let total_bytes: u64 = entries.iter().map(|e| e.data.len() as u64).sum();
     if let Ok(mut map) = jobs.lock() {
         if let Some(j) = map.get_mut(job_id) {
+            j.phase = "preflight".into();
             j.total = total;
+            j.total_bytes = total_bytes;
         }
     }
 
@@ -2214,11 +2275,15 @@ fn execute_archive_apply(
             "batchId": null,
             "applied": 0,
             "total": total,
+            "appliedBytes": 0,
+            "totalBytes": total_bytes,
+            "elapsedMs": started.elapsed().as_millis() as u64,
             "conflicts": conflicts
         });
         if let Ok(mut map) = jobs.lock() {
             if let Some(j) = map.get_mut(job_id) {
                 j.status = if ok { "completed" } else { "conflict" }.into();
+                j.phase = "done".into();
                 j.conflicts = conflicts;
                 j.result = Some(val.clone());
             }
@@ -2227,17 +2292,24 @@ fn execute_archive_apply(
     }
 
     // 커밋 직전 프로필 활성·rw 권한 재검증
-    let p = profile::load()?;
-    if !p.enabled
-        || !p
-            .workspaces
-            .iter()
-            .any(|w| w.id == ticket.workspace_id && w.active && w.mode == Mode::Rw)
-    {
-        return Err("workspace write access was revoked".into());
+    if verify_profile {
+        let p = profile::load()?;
+        if !p.enabled
+            || !p
+                .workspaces
+                .iter()
+                .any(|w| w.id == ticket.workspace_id && w.active && w.mode == Mode::Rw)
+        {
+            return Err("workspace write access was revoked".into());
+        }
     }
 
     // 2단계: `.mcp-trash/batch-<ts>-<seq>/` 백업 폴더 생성 및 순차 반영
+    if let Ok(mut map) = jobs.lock() {
+        if let Some(j) = map.get_mut(job_id) {
+            j.phase = "applying".into();
+        }
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2248,8 +2320,15 @@ fn execute_archive_apply(
     fs::create_dir_all(&batch_dir).map_err(|e| format!("cannot create batch backup dir: {e}"))?;
 
     let mut undo_log: Vec<HostUndoEntry> = Vec::with_capacity(total);
+    let mut applied_hashes: serde_json::Map<String, serde_json::Value> = serde_json::Map::with_capacity(total);
+    let mut applied_bytes = 0u64;
     for (idx, entry) in entries.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
+            if let Ok(mut map) = jobs.lock() {
+                if let Some(j) = map.get_mut(job_id) {
+                    j.phase = "rolling_back".into();
+                }
+            }
             let rb_errs = unwind_host_entries(&ticket.workspace_path, &batch_dir, &undo_log);
             let msg = if rb_errs.is_empty() {
                 "archive apply cancelled; all prior changes rolled back safely".to_owned()
@@ -2259,13 +2338,14 @@ fn execute_archive_apply(
             if let Ok(mut map) = jobs.lock() {
                 if let Some(j) = map.get_mut(job_id) {
                     j.status = "cancelled".into();
+                    j.phase = "done".into();
                     j.error = Some(msg.clone());
                 }
             }
             return Err(msg);
         }
 
-        let step_res: Result<(), String> = (|| {
+        let step_res: Result<String, String> = (|| {
             let dst = ticket.workspace_path.join(&entry.rel_path);
             let parent = dst.parent().ok_or_else(|| "invalid parent".to_owned())?;
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed for '{}': {e}", entry.rel_path))?;
@@ -2297,32 +2377,90 @@ fn execute_archive_apply(
                 from: None,
                 backup_file,
             });
-            Ok(())
+            let sha = bytes_to_hex(&Sha256::digest(&entry.data));
+            Ok(sha)
         })();
 
-        if let Err(err) = step_res {
+        match step_res {
+            Ok(sha) => {
+                applied_bytes += entry.data.len() as u64;
+                applied_hashes.insert(entry.rel_path.clone(), serde_json::Value::String(sha));
+            }
+            Err(err) => {
+                if let Ok(mut map) = jobs.lock() {
+                    if let Some(j) = map.get_mut(job_id) {
+                        j.phase = "rolling_back".into();
+                    }
+                }
+                let rb_errs = unwind_host_entries(&ticket.workspace_path, &batch_dir, &undo_log);
+                let msg = if rb_errs.is_empty() {
+                    format!("archive apply failed at #{idx} ({err}); all prior changes rolled back safely")
+                } else {
+                    format!(
+                        "archive apply failed at #{idx} ({err}); rollback warnings: {}",
+                        rb_errs.join("; ")
+                    )
+                };
+                if let Ok(mut map) = jobs.lock() {
+                    if let Some(j) = map.get_mut(job_id) {
+                        j.status = "failed".into();
+                        j.phase = "done".into();
+                        j.error = Some(msg.clone());
+                    }
+                }
+                return Err(msg);
+            }
+        }
+
+        if let Ok(mut map) = jobs.lock() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.applied = idx + 1;
+                j.applied_bytes = applied_bytes;
+            }
+        }
+    }
+
+    // 2.5단계: 선택적 사후 해시 검증(expected_post_hashes) — 불일치 시 자동 롤백
+    if !ticket.expected_post_hashes.is_empty() {
+        if let Ok(mut map) = jobs.lock() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.phase = "verifying".into();
+            }
+        }
+        let mut mismatches = Vec::new();
+        for (rel, exp) in &ticket.expected_post_hashes {
+            let dst = ticket.workspace_path.join(rel);
+            if let Err(err) = check_host_expected_sha256(&dst, rel, Some(exp.as_str())) {
+                mismatches.push(err);
+            }
+        }
+        if !mismatches.is_empty() {
+            if let Ok(mut map) = jobs.lock() {
+                if let Some(j) = map.get_mut(job_id) {
+                    j.phase = "rolling_back".into();
+                }
+            }
             let rb_errs = unwind_host_entries(&ticket.workspace_path, &batch_dir, &undo_log);
             let msg = if rb_errs.is_empty() {
-                format!("archive apply failed at #{idx} ({err}); all prior changes rolled back safely")
+                format!(
+                    "post-apply hash verification failed ({}); all changes rolled back safely",
+                    mismatches.join("; ")
+                )
             } else {
                 format!(
-                    "archive apply failed at #{idx} ({err}); rollback warnings: {}",
+                    "post-apply hash verification failed ({}); rollback warnings: {}",
+                    mismatches.join("; "),
                     rb_errs.join("; ")
                 )
             };
             if let Ok(mut map) = jobs.lock() {
                 if let Some(j) = map.get_mut(job_id) {
                     j.status = "failed".into();
+                    j.phase = "done".into();
                     j.error = Some(msg.clone());
                 }
             }
             return Err(msg);
-        }
-
-        if let Ok(mut map) = jobs.lock() {
-            if let Some(j) = map.get_mut(job_id) {
-                j.applied = idx + 1;
-            }
         }
     }
 
@@ -2342,6 +2480,11 @@ fn execute_archive_apply(
         "batchId": batch_id,
         "applied": total,
         "total": total,
+        "appliedBytes": applied_bytes,
+        "totalBytes": total_bytes,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+        "verified": !ticket.expected_post_hashes.is_empty(),
+        "appliedHashes": applied_hashes,
         "conflicts": []
     });
     if let Some(ref key) = ticket.idempotency_key {
@@ -2355,8 +2498,10 @@ fn execute_archive_apply(
     if let Ok(mut map) = jobs.lock() {
         if let Some(j) = map.get_mut(job_id) {
             j.status = "completed".into();
+            j.phase = "done".into();
             j.batch_id = Some(batch_id);
             j.applied = total;
+            j.applied_bytes = applied_bytes;
             j.result = Some(result_val.clone());
         }
     }
@@ -2747,9 +2892,13 @@ fn handle_http_connection(
                     job_id: job_id.clone(),
                     batch_id: None,
                     status: "running".into(),
+                    phase: "parsing".into(),
                     dry_run: ticket.dry_run,
                     applied: 0,
                     total: 0,
+                    applied_bytes: 0,
+                    total_bytes: 0,
+                    started_at: Instant::now(),
                     conflicts: Vec::new(),
                     error: None,
                     cancel: Arc::clone(&cancel),
@@ -3030,12 +3179,16 @@ fn handle_http_connection(
     match result {
         Ok(Some(reply)) => {
             drop(guard);
+            let is_status_call = json_val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+                && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_status");
             // delivery == "auto"에서 2 MiB 인라인 한도를 초과하면 자동으로 1 GiB 디스크 스트리밍 URL로 폴백합니다.
             let final_reply = if is_archive_call
                 && archive_delivery == "auto"
                 && (reply.contains("exceeds") || reply.contains("archive budget exceeded"))
             {
                 build_url_archive_rpc_reply(&json_val, status, downloads).unwrap_or(reply)
+            } else if is_status_call {
+                enrich_status_reply_with_jobs(&reply, jobs).unwrap_or(reply)
             } else {
                 reply
             };
@@ -3116,6 +3269,43 @@ fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
         upload_offset,
         upload_final,
     })
+}
+
+/// 컨테이너 `workspace_status` 응답 JSON에 원격 브리지의 최근 아카이브 적용 작업 목록(`recentJobs`)을 병합합니다.
+fn enrich_status_reply_with_jobs(reply_raw: &str, jobs: &JobStore) -> Option<String> {
+    let mut rpc: serde_json::Value = serde_json::from_str(reply_raw).ok()?;
+    let text = rpc.pointer("/result/content/0/text")?.as_str()?;
+    let mut status_obj: serde_json::Value = serde_json::from_str(text).ok()?;
+    let recent: Vec<serde_json::Value> = jobs
+        .lock()
+        .ok()
+        .map(|map| {
+            let mut list: Vec<_> = map.values().collect();
+            list.sort_by_key(|j| std::cmp::Reverse(j.started_at));
+            list.into_iter()
+                .take(5)
+                .map(|j| {
+                    serde_json::json!({
+                        "jobId": j.job_id,
+                        "batchId": j.batch_id,
+                        "status": j.status,
+                        "phase": j.phase,
+                        "applied": j.applied,
+                        "total": j.total,
+                        "appliedBytes": j.applied_bytes,
+                        "totalBytes": j.total_bytes
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(obj) = status_obj.as_object_mut() {
+        obj.insert("recentJobs".into(), serde_json::Value::Array(recent));
+    }
+    if let Some(slot) = rpc.pointer_mut("/result/content/0/text") {
+        *slot = serde_json::Value::String(status_obj.to_string());
+    }
+    serde_json::to_string(&rpc).ok()
 }
 
 // CORS 헤더를 포함한 HTTP/1.1 응답을 전송합니다.
@@ -3239,5 +3429,165 @@ mod tests {
         assert_eq!(entries[0].data, data1);
         assert_eq!(entries[1].rel_path, "dir/b.txt");
         assert_eq!(entries[1].data, plain2);
+    }
+
+    #[test]
+    fn archive_apply_conflict_dry_run_post_verify_rollback_and_idempotency() {
+        let ws = std::env::temp_dir().join(format!("wmcp-apply-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("keep.txt"), b"original-v1").unwrap();
+        let orig_sha = file_sha256_hex(&ws.join("keep.txt")).unwrap();
+
+        // 2개 파일(keep.txt 교체 + added/new.txt 신규)이 담긴 최소 Stored ZIP 생성
+        let build_zip = |files: &[(&[u8], &[u8])]| -> Vec<u8> {
+            let mut zip = Vec::new();
+            let mut cd = Vec::new();
+            for (name, data) in files {
+                let lh_off = zip.len() as u32;
+                zip.extend_from_slice(b"PK\x03\x04");
+                zip.extend_from_slice(&20u16.to_le_bytes());
+                zip.extend_from_slice(&0u16.to_le_bytes());
+                zip.extend_from_slice(&0u16.to_le_bytes());
+                zip.extend_from_slice(&0u32.to_le_bytes());
+                zip.extend_from_slice(&0u32.to_le_bytes());
+                zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                zip.extend_from_slice(&0u16.to_le_bytes());
+                zip.extend_from_slice(name);
+                zip.extend_from_slice(data);
+
+                cd.extend_from_slice(b"PK\x01\x02");
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&lh_off.to_le_bytes());
+                cd.extend_from_slice(name);
+            }
+            let cd_off = zip.len() as u32;
+            let cd_len = cd.len() as u32;
+            let cnt = files.len() as u16;
+            zip.extend_from_slice(&cd);
+            zip.extend_from_slice(b"PK\x05\x06");
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&cnt.to_le_bytes());
+            zip.extend_from_slice(&cnt.to_le_bytes());
+            zip.extend_from_slice(&cd_len.to_le_bytes());
+            zip.extend_from_slice(&cd_off.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip
+        };
+        let zip_path = ws.join("patch.zip");
+        fs::write(
+            &zip_path,
+            build_zip(&[(b"keep.txt", b"updated-v2"), (b"added/new.txt", b"brand-new")]),
+        )
+        .unwrap();
+
+        let jobs: JobStore = Arc::new(Mutex::new(HashMap::new()));
+        let idem: IdempotencyStore = Arc::new(Mutex::new(HashMap::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let make_ticket = |dry_run, exp: HashMap<String, String>, post: HashMap<String, String>, key: Option<&str>| {
+            PendingArchiveApply {
+                workspace_id: "0".repeat(32),
+                workspace_path: ws.clone(),
+                alias: "test".into(),
+                format: "zip".into(),
+                dry_run,
+                expected_hashes: exp,
+                expected_post_hashes: post,
+                idempotency_key: key.map(str::to_owned),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            }
+        };
+
+        // 1. expected_hashes 충돌 시 디스크 무변경 확인
+        let mut bad_exp = HashMap::new();
+        bad_exp.insert("keep.txt".into(), "f".repeat(64));
+        let r = execute_archive_apply_core(
+            &zip_path,
+            &make_ticket(false, bad_exp, HashMap::new(), None),
+            "job-conflict",
+            &cancel,
+            &jobs,
+            &idem,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(fs::read(ws.join("keep.txt")).unwrap(), b"original-v1");
+        assert!(!ws.join("added/new.txt").exists());
+
+        // 2. 사후 해시 검증 실패(장애 주입) 시 자동 롤백으로 원본 복원 및 신규 파일 제거 확인
+        let mut bad_post = HashMap::new();
+        bad_post.insert("keep.txt".into(), "0".repeat(64));
+        let err = execute_archive_apply_core(
+            &zip_path,
+            &make_ticket(false, HashMap::new(), bad_post, None),
+            "job-post-fail",
+            &cancel,
+            &jobs,
+            &idem,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("rolled back"));
+        assert_eq!(fs::read(ws.join("keep.txt")).unwrap(), b"original-v1");
+        assert!(!ws.join("added/new.txt").exists());
+
+        // 3. 취소 플래그(cancel=true) 주입 시 즉시 롤백 확인
+        cancel.store(true, Ordering::Release);
+        let err_c = execute_archive_apply_core(
+            &zip_path,
+            &make_ticket(false, HashMap::new(), HashMap::new(), None),
+            "job-cancel",
+            &cancel,
+            &jobs,
+            &idem,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_c.contains("cancelled"));
+        assert_eq!(fs::read(ws.join("keep.txt")).unwrap(), b"original-v1");
+        cancel.store(false, Ordering::Release);
+
+        // 4. 정상 적용 + appliedHashes 검증 + idempotency_key 재시도 무변경 확인
+        let mut good_exp = HashMap::new();
+        good_exp.insert("keep.txt".into(), orig_sha);
+        let mut good_post = HashMap::new();
+        good_post.insert("keep.txt".into(), bytes_to_hex(&Sha256::digest(b"updated-v2")));
+        let t_ok = make_ticket(false, good_exp, good_post, Some("idem-zip-1"));
+        let r1 = execute_archive_apply_core(&zip_path, &t_ok, "job-ok", &cancel, &jobs, &idem, false).unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["applied"], 2);
+        assert_eq!(r1["verified"], true);
+        assert_eq!(
+            r1["appliedHashes"]["added/new.txt"],
+            bytes_to_hex(&Sha256::digest(b"brand-new"))
+        );
+        assert_eq!(fs::read(ws.join("keep.txt")).unwrap(), b"updated-v2");
+        assert_eq!(fs::read(ws.join("added/new.txt")).unwrap(), b"brand-new");
+        let batch_id = r1["batchId"].as_str().unwrap();
+        assert!(ws.join(".mcp-trash").join(batch_id).join("manifest.json").is_file());
+
+        // 같은 idempotency_key로 재시도 시 캐시 결과 반환(expected_hashes가 이제는 달라도 재실행 안 함)
+        let r2 = execute_archive_apply_core(&zip_path, &t_ok, "job-ok-2", &cancel, &jobs, &idem, false).unwrap();
+        assert_eq!(r2["batchId"], r1["batchId"]);
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -123,7 +123,7 @@ fn text_arg<'a>(args: &'a Object, field: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("'{field}' must be a string."))
 }
 
-/// 선택적 문자열 배열 인자(`paths`)를 검증해 `Vec<String>`으로 파싱합니다(최대 2,000개).
+/// 선택적 문자열 배열 인자(`paths`)를 검증해 `Vec<String>`으로 파싱합니다(최대 5,000개).
 fn parse_optional_string_list(args: &Object, field: &str) -> Result<Option<Vec<String>>, String> {
     let Some(val) = args.get(field) else {
         return Ok(None);
@@ -131,8 +131,8 @@ fn parse_optional_string_list(args: &Object, field: &str) -> Result<Option<Vec<S
     let arr = val
         .as_array()
         .ok_or_else(|| format!("'{field}' must be an array of strings."))?;
-    if arr.len() > 2000 {
-        return Err(format!("'{field}' exceeds maximum 2000 entries."));
+    if arr.len() > 5000 {
+        return Err(format!("'{field}' exceeds maximum 5000 entries."));
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -194,6 +194,7 @@ impl<'a> Access<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Catalog,
+    Status,
     List,
     Tree,
     Search,
@@ -212,8 +213,9 @@ enum Tool {
     Move,
     Trash,
 }
-const TOOLS: [Tool; 18] = [
+const TOOLS: [Tool; 19] = [
     Tool::Catalog,
+    Tool::Status,
     Tool::List,
     Tool::Tree,
     Tool::Search,
@@ -238,6 +240,7 @@ impl Tool {
     fn name(self) -> &'static str {
         match self {
             Self::Catalog => "workspace_catalog",
+            Self::Status => "workspace_status",
             Self::List => "workspace_list",
             Self::Tree => "workspace_tree",
             Self::Search => "workspace_search",
@@ -314,28 +317,36 @@ impl Tool {
             "items":{"type":"string","minLength":1,"maxLength":MAX_PATH_BYTES},
             "description":"Optional explicit list of relative file paths instead of scanning the directory."
         });
+        let include_ignored_prop = json!({
+            "type":"boolean",
+            "default":false,
+            "description":"When true, includes default-ignored folders (build, dist, target, node_modules, etc.) and .gitignore entries; .git and .mcp-trash remain protected."
+        });
         let (description, mut properties, mut required) = match self {
             Self::Catalog => (
                 "List only the approved workspace IDs, aliases and read/write modes for this session. Returns a JSON array as text, never host paths.",
+                json!({}), vec![]),
+            Self::Status => (
+                "Return remaining session write budget, server limits (maxFiles/maxBytes), cooperative lock status, recent rollbackable batches, and recent remote jobs in one call.",
                 json!({}), vec![]),
             Self::List => (
                 "List one directory, not recursively. Omit path for the workspace root. Returns a JSON array of visible names as text; a directory with over 256 total entries is rejected.",
                 json!({"path":path}), vec![]),
             Self::Tree => (
-                "Recursively list the project directory tree with file sizes in one call. Skips heavy build/cache folders (.git, node_modules, target, .tools, dist, build) by default.",
-                json!({"path":path, "max_depth":{"type":"integer","minimum":1,"maximum":12,"default":6,"description":"Maximum recursion depth (1..12)."}}),
+                "Recursively list the project directory tree with file sizes in one call. Skips heavy build/cache folders by default unless include_ignored=true.",
+                json!({"path":path, "max_depth":{"type":"integer","minimum":1,"maximum":12,"default":6,"description":"Maximum recursion depth (1..12)."}, "include_ignored":include_ignored_prop.clone()}),
                 vec![]),
             Self::Search => (
                 "Case-insensitive substring search across UTF-8 text files in the workspace. Returns 'path:line: snippet' matches.",
                 json!({"query":{"type":"string","minLength":1,"maxLength":256,"description":"Substring to search for."}, "path":path}),
                 vec!["query"]),
             Self::HashManifest => (
-                "Return stat metadata (kind, size, mtimeMs) and SHA-256 hashes for specific relative 'paths' or an entire directory tree (supports binary files like .rbxl up to 128 MiB).",
-                json!({"path":path, "paths":paths_array.clone()}),
+                "Return stat metadata (kind, size, mtimeMs) and SHA-256 hashes for specific relative 'paths' or an entire directory tree (up to 5,000 entries, binary files up to 128 MiB).",
+                json!({"path":path, "paths":paths_array.clone(), "include_ignored":include_ignored_prop.clone()}),
                 vec![]),
             Self::Archive => (
-                "Export the workspace, a subdirectory, or an explicit 'paths' list as a .tar.gz archive (skips build/cache dirs and .gitignore). Default delivery='auto' returns inline base64 up to 2 MiB, or automatically streams up to 1 GiB to a 10-min cached HTTPS download URL on remote tunnels.",
-                json!({"path":path, "paths":paths_array, "delivery":{"type":"string","enum":["auto","inline","url"],"default":"auto","description":"'auto' (default): inline <=2 MiB, disk-streamed HTTPS URL >2 MiB (up to 1 GiB); 'inline': base64 only (<=2 MiB); 'url': always disk-streamed HTTPS URL (up to 1 GiB)."}}),
+                "Export the workspace, a subdirectory, or an explicit 'paths' list as a .tar.gz archive. Default delivery='auto' returns inline base64 up to 2 MiB, or automatically streams up to 1 GiB to a 10-min cached HTTPS download URL on remote tunnels.",
+                json!({"path":path, "paths":paths_array, "include_ignored":include_ignored_prop, "delivery":{"type":"string","enum":["auto","inline","url"],"default":"auto","description":"'auto' (default): inline <=2 MiB, disk-streamed HTTPS URL >2 MiB (up to 1 GiB); 'inline': base64 only (<=2 MiB); 'url': always disk-streamed HTTPS URL (up to 1 GiB)."}}),
                 vec![]),
             Self::Read => (
                 "Read a regular UTF-8 text file (up to 64 KiB full read, or up to 2 MiB when using 1-indexed start_line/end_line).",
@@ -372,10 +383,11 @@ impl Tool {
                        "idempotency_key":{"type":"string","maxLength":128,"description":"Optional deduplication key; retries return the cached result without re-applying."}}),
                 vec!["operations"]),
             Self::ApplyArchive => (
-                "Request a 10-minute HTTPS upload URL (remote tunnel) to apply a .tar.gz or .zip archive of many files in one shot with dry_run, expected_hashes conflict check, automatic backup, automatic rollback on error, and async job_id tracking.",
+                "Request a 10-minute HTTPS upload URL (remote tunnel) to apply a .tar.gz or .zip archive of many files in one shot with dry_run, expected_hashes conflict check, automatic post-apply SHA-256 verification (appliedHashes / expected_post_hashes), automatic backup, automatic rollback on error, and async job_id tracking.",
                 json!({"format":{"type":"string","enum":["tar.gz","zip"],"default":"zip","description":"Archive format to upload ('zip' or 'tar.gz')."},
                        "dry_run":{"type":"boolean","default":false,"description":"When true, validates archive entries and expected_hashes without writing files."},
-                       "expected_hashes":{"type":"object","description":"Optional map of relative path -> expected 64-hex SHA-256 (or '' for must-not-exist)."},
+                       "expected_hashes":{"type":"object","description":"Optional pre-apply optimistic lock map of relative path -> expected 64-hex SHA-256 (or '' for must-not-exist)."},
+                       "expected_post_hashes":{"type":"object","description":"Optional post-apply verification map of relative path -> expected 64-hex SHA-256; mismatches trigger automatic rollback."},
                        "idempotency_key":{"type":"string","maxLength":128,"description":"Optional deduplication key."}}),
                 vec![]),
             Self::Rollback => (
@@ -442,25 +454,27 @@ impl Tool {
             (Self::Upload, false) => &["path", "mode", "delivery", "base64", "expected_sha256"],
             (Self::ApplyBatch, true) => &["workspace_id", "operations", "dry_run", "idempotency_key"],
             (Self::ApplyBatch, false) => &["operations", "dry_run", "idempotency_key"],
-            (Self::ApplyArchive, true) => &["workspace_id", "format", "dry_run", "expected_hashes", "idempotency_key"],
-            (Self::ApplyArchive, false) => &["format", "dry_run", "expected_hashes", "idempotency_key"],
+            (Self::ApplyArchive, true) => &["workspace_id", "format", "dry_run", "expected_hashes", "expected_post_hashes", "idempotency_key"],
+            (Self::ApplyArchive, false) => &["format", "dry_run", "expected_hashes", "expected_post_hashes", "idempotency_key"],
             (Self::Rollback, true) => &["workspace_id", "batch_id"],
             (Self::Rollback, false) => &["batch_id"],
             (Self::JobStatus, _) => &["job_id", "action"],
             (Self::Lock, true) => &["workspace_id", "action", "owner", "ttl_secs"],
             (Self::Lock, false) => &["action", "owner", "ttl_secs"],
+            (Self::Status, true) => &["workspace_id"],
+            (Self::Status, false) => &[],
             (Self::Read, true) => &["workspace_id", "path", "start_line", "end_line"],
             (Self::Read, false) => &["path", "start_line", "end_line"],
             (Self::Move, true) => &["workspace_id", "from", "to"],
             (Self::Move, false) => &["from", "to"],
-            (Self::Tree, true) => &["workspace_id", "path", "max_depth"],
-            (Self::Tree, false) => &["path", "max_depth"],
+            (Self::Tree, true) => &["workspace_id", "path", "max_depth", "include_ignored"],
+            (Self::Tree, false) => &["path", "max_depth", "include_ignored"],
             (Self::Search, true) => &["workspace_id", "query", "path"],
             (Self::Search, false) => &["query", "path"],
-            (Self::HashManifest, true) => &["workspace_id", "path", "paths"],
-            (Self::HashManifest, false) => &["path", "paths"],
-            (Self::Archive, true) => &["workspace_id", "path", "paths", "delivery"],
-            (Self::Archive, false) => &["path", "paths", "delivery"],
+            (Self::HashManifest, true) => &["workspace_id", "path", "paths", "include_ignored"],
+            (Self::HashManifest, false) => &["path", "paths", "include_ignored"],
+            (Self::Archive, true) => &["workspace_id", "path", "paths", "include_ignored", "delivery"],
+            (Self::Archive, false) => &["path", "paths", "include_ignored", "delivery"],
             (_, true) => &["workspace_id", "path"],
             (_, false) => &["path"],
         };
@@ -564,6 +578,33 @@ impl Tool {
             }
             return Ok(encoded);
         }
+        if self == Self::Status {
+            let lock = fs.lock_op("status", "", 300)?;
+            let recent_batches = fs.recent_batches(10);
+            let out = json!({
+                "budget": {
+                    "writesUsed": limits.writes,
+                    "writesRemaining": MAX_SESSION_WRITES.saturating_sub(limits.writes),
+                    "maxSessionWrites": MAX_SESSION_WRITES,
+                    "writtenBytes": limits.written_bytes,
+                    "remainingWriteBytes": MAX_SESSION_WRITE_BYTES.saturating_sub(limits.written_bytes),
+                    "maxSessionWriteBytes": MAX_SESSION_WRITE_BYTES,
+                    "maxCallsPerSecond": MAX_CALLS_PER_SECOND
+                },
+                "limits": {
+                    "maxBatchOps": crate::container::file_access::MAX_BATCH_OPS,
+                    "maxManifestEntries": crate::container::file_access::MAX_MANIFEST_ENTRIES,
+                    "maxArchiveInlineGzBytes": crate::container::file_access::MAX_ARCHIVE_INLINE_GZ_BYTES,
+                    "maxApplyArchiveBytes": 256u64 * 1024 * 1024,
+                    "maxApplyArchiveFiles": 5000usize,
+                    "maxUploadBytes": 1024u64 * 1024 * 1024
+                },
+                "lock": lock,
+                "recentBatches": recent_batches
+            });
+            return serde_json::to_string(&out)
+                .map_err(|_| "Could not encode workspace status.".to_string());
+        }
         if self == Self::Move {
             let from = text_arg(args, "from")?;
             let to = text_arg(args, "to")?;
@@ -602,6 +643,7 @@ impl Tool {
         }
         match self {
             Self::Catalog
+            | Self::Status
             | Self::Move
             | Self::ApplyBatch
             | Self::ApplyArchive
@@ -620,7 +662,11 @@ impl Tool {
                     })
                     .transpose()?
                     .unwrap_or(6) as usize;
-                fs.tree(path, depth)
+                let include_ignored = args
+                    .get("include_ignored")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                fs.tree(path, depth, include_ignored)
             }
             Self::Search => {
                 let query = text_arg(args, "query")?;
@@ -628,7 +674,11 @@ impl Tool {
             }
             Self::HashManifest => {
                 let paths_opt = parse_optional_string_list(args, "paths")?;
-                let out = fs.hash_manifest(path, paths_opt.as_deref())?;
+                let include_ignored = args
+                    .get("include_ignored")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let out = fs.hash_manifest(path, paths_opt.as_deref(), include_ignored)?;
                 serde_json::to_string(&out)
                     .map_err(|_| "Could not encode hash manifest.".to_string())
             }
@@ -641,7 +691,12 @@ impl Tool {
                         .ok_or_else(|| "'delivery' must be 'auto', 'inline', or 'url'.".to_string())?,
                 };
                 let paths_opt = parse_optional_string_list(args, "paths")?;
-                let (gz, files, raw_bytes) = fs.archive_tar_gz_filtered(path, paths_opt.as_deref())?;
+                let include_ignored = args
+                    .get("include_ignored")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let (gz, files, raw_bytes) =
+                    fs.archive_tar_gz_filtered(path, paths_opt.as_deref(), include_ignored)?;
                 let inline_limit = crate::container::file_access::MAX_ARCHIVE_INLINE_GZ_BYTES;
                 if requested == "inline" && gz.len() > inline_limit {
                     return Err(format!(
@@ -1723,5 +1778,29 @@ mod tests {
             serde_json::from_str::<Value>(out_text(&res[4])).unwrap()["locked"],
             false
         );
+
+        // 4. workspace_status + include_ignored (build 폴더 포함 여부) 검증
+        fs::create_dir_all(f.path.join("build")).unwrap();
+        fs::write(f.path.join("build/out.txt"), "artifact").unwrap();
+        let res = run_profile(
+            &rows,
+            vec![
+                scoped_tool(13, "workspace_status", A, json!({})),
+                scoped_tool(14, "workspace_tree", A, json!({"include_ignored":false})),
+                scoped_tool(15, "workspace_tree", A, json!({"include_ignored":true})),
+                scoped_tool(16, "workspace_hash_manifest", A, json!({"include_ignored":true})),
+            ],
+        );
+        let st: Value = serde_json::from_str(out_text(&res[0])).unwrap();
+        assert_eq!(st["budget"]["maxSessionWrites"], MAX_SESSION_WRITES);
+        assert_eq!(st["limits"]["maxManifestEntries"], 5000);
+        assert!(out_text(&res[1]).contains("build/ (skipped)"));
+        assert!(out_text(&res[2]).contains("build/out.txt"));
+        let hm_inc: Value = serde_json::from_str(out_text(&res[3])).unwrap();
+        assert!(hm_inc["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "build/out.txt"));
     }
 }

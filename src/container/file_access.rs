@@ -32,8 +32,8 @@ use std::path::{Component, Path};
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_RANGE_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HASH_FILE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_MANIFEST_ENTRIES: usize = 2000;
-const MAX_BATCH_OPS: usize = 500;
+pub const MAX_MANIFEST_ENTRIES: usize = 5000;
+pub const MAX_BATCH_OPS: usize = 500;
 const MAX_GITIGNORE_BYTES: usize = 32 * 1024;
 const MAX_ENTRIES: usize = 256;
 const MAX_TREE_ENTRIES: usize = 1000;
@@ -1087,8 +1087,8 @@ impl FileAccess {
     }
 
     /// 워크스페이스(또는 하위 경로)의 재귀적 파일·폴더 트리를 크기와 함께 반환합니다.
-    /// 대용량 빌드/캐시 폴더와 루트 `.gitignore` 규칙에 해당하는 항목은 기본 생략합니다.
-    pub fn tree(&self, path: &str, max_depth: usize) -> Result<String, String> {
+    /// `include_ignored`가 `false`이면 대용량 빌드/캐시 폴더와 루트 `.gitignore` 항목을 생략합니다.
+    pub fn tree(&self, path: &str, max_depth: usize, include_ignored: bool) -> Result<String, String> {
         let rel = relative(path, true)?;
         let depth_limit = max_depth.clamp(1, MAX_TREE_DEPTH);
         let root_dir = scoped(
@@ -1097,7 +1097,11 @@ impl FileAccess {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
         .map_err(|e| context("cannot open directory for tree", e))?;
-        let ignore = self.load_gitignore();
+        let ignore = if include_ignored {
+            GitIgnore::default()
+        } else {
+            self.load_gitignore()
+        };
         let mut lines = Vec::new();
         let mut truncated = false;
         self.walk_tree(
@@ -1105,6 +1109,7 @@ impl FileAccess {
             "",
             0,
             depth_limit,
+            include_ignored,
             &ignore,
             &mut lines,
             &mut truncated,
@@ -1123,6 +1128,7 @@ impl FileAccess {
         prefix: &str,
         depth: usize,
         max_depth: usize,
+        include_ignored: bool,
         ignore: &GitIgnore,
         lines: &mut Vec<String>,
         truncated: &mut bool,
@@ -1145,7 +1151,11 @@ impl FileAccess {
                 format!("{prefix}/{name}")
             };
             if m.is_dir() {
-                if is_default_ignored_dir(&name) || ignore.is_ignored(&rel_entry, &name, true) {
+                let skipped = is_always_protected_dir(&name)
+                    || (!include_ignored
+                        && (is_default_ignored_dir(&name)
+                            || ignore.is_ignored(&rel_entry, &name, true)));
+                if skipped {
                     lines.push(format!("{rel_entry}/ (skipped)"));
                     continue;
                 }
@@ -1161,6 +1171,7 @@ impl FileAccess {
                             &rel_entry,
                             depth + 1,
                             max_depth,
+                            include_ignored,
                             ignore,
                             lines,
                             truncated,
@@ -1168,7 +1179,7 @@ impl FileAccess {
                     }
                 }
             } else if regular(&m).is_ok() {
-                if ignore.is_ignored(&rel_entry, &name, false) {
+                if !include_ignored && ignore.is_ignored(&rel_entry, &name, false) {
                     continue;
                 }
                 lines.push(format!("{rel_entry} ({} B)", m.len()));
@@ -1293,7 +1304,7 @@ impl FileAccess {
 
     /// 워크스페이스(또는 하위 경로)의 일반 파일들을 POSIX ustar `.tar.gz`로 압축해 반환합니다.
     /// 반환값은 `(gz_bytes, file_count, total_raw_bytes)`입니다.
-    pub fn archive_tar_gz(&self, path: &str) -> Result<(Vec<u8>, usize, usize), String> {
+    pub fn archive_tar_gz(&self, path: &str, include_ignored: bool) -> Result<(Vec<u8>, usize, usize), String> {
         let rel = relative(path, true)?;
         let root_dir = scoped(
             self.root.as_raw_fd(),
@@ -1301,7 +1312,11 @@ impl FileAccess {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
         .map_err(|e| context("cannot open directory for archive", e))?;
-        let ignore = self.load_gitignore();
+        let ignore = if include_ignored {
+            GitIgnore::default()
+        } else {
+            self.load_gitignore()
+        };
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut file_count = 0usize;
         let mut total_raw = 0usize;
@@ -1309,6 +1324,7 @@ impl FileAccess {
             &root_dir,
             "",
             0,
+            include_ignored,
             &ignore,
             &mut encoder,
             &mut file_count,
@@ -1338,6 +1354,7 @@ impl FileAccess {
         dir: &File,
         prefix: &str,
         depth: usize,
+        include_ignored: bool,
         ignore: &GitIgnore,
         out: &mut impl Write,
         file_count: &mut usize,
@@ -1360,7 +1377,11 @@ impl FileAccess {
                 format!("{prefix}/{name}")
             };
             if m.is_dir() {
-                if is_default_ignored_dir(&name) || ignore.is_ignored(&rel_entry, &name, true) {
+                if is_always_protected_dir(&name)
+                    || (!include_ignored
+                        && (is_default_ignored_dir(&name)
+                            || ignore.is_ignored(&rel_entry, &name, true)))
+                {
                     continue;
                 }
                 if let Ok(sub) = scoped(
@@ -1372,6 +1393,7 @@ impl FileAccess {
                         &sub,
                         &rel_entry,
                         depth + 1,
+                        include_ignored,
                         ignore,
                         out,
                         file_count,
@@ -1379,7 +1401,7 @@ impl FileAccess {
                     )?;
                 }
             } else if regular(&m).is_ok() {
-                if ignore.is_ignored(&rel_entry, &name, false) {
+                if !include_ignored && ignore.is_ignored(&rel_entry, &name, false) {
                     continue;
                 }
                 let len = m.len() as usize;
@@ -1491,6 +1513,7 @@ impl FileAccess {
         &self,
         path: &str,
         paths: Option<&[String]>,
+        include_ignored: bool,
     ) -> Result<serde_json::Value, String> {
         let mut items = Vec::new();
         let mut truncated = false;
@@ -1542,13 +1565,25 @@ impl FileAccess {
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             )
             .map_err(|e| context("cannot open directory for manifest", e))?;
-            let ignore = self.load_gitignore();
+            let ignore = if include_ignored {
+                GitIgnore::default()
+            } else {
+                self.load_gitignore()
+            };
             let prefix = if path.is_empty() || path == "." {
                 ""
             } else {
                 path.trim_end_matches('/')
             };
-            self.walk_manifest(&root_dir, prefix, 0, &ignore, &mut items, &mut truncated)?;
+            self.walk_manifest(
+                &root_dir,
+                prefix,
+                0,
+                include_ignored,
+                &ignore,
+                &mut items,
+                &mut truncated,
+            )?;
         }
         Ok(serde_json::json!({
             "count": items.len(),
@@ -1558,11 +1593,13 @@ impl FileAccess {
     }
 
     /// 디렉터리를 재귀 순회하며 일반 파일들의 SHA-256 매니페스트를 수집합니다.
+    #[allow(clippy::too_many_arguments)]
     fn walk_manifest(
         &self,
         dir: &File,
         prefix: &str,
         depth: usize,
+        include_ignored: bool,
         ignore: &GitIgnore,
         items: &mut Vec<serde_json::Value>,
         truncated: &mut bool,
@@ -1588,7 +1625,11 @@ impl FileAccess {
                 format!("{prefix}/{name}")
             };
             if m.is_dir() {
-                if is_default_ignored_dir(&name) || ignore.is_ignored(&rel_entry, &name, true) {
+                if is_always_protected_dir(&name)
+                    || (!include_ignored
+                        && (is_default_ignored_dir(&name)
+                            || ignore.is_ignored(&rel_entry, &name, true)))
+                {
                     continue;
                 }
                 if let Ok(sub) = scoped(
@@ -1596,10 +1637,18 @@ impl FileAccess {
                     &c_name,
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
                 ) {
-                    self.walk_manifest(&sub, &rel_entry, depth + 1, ignore, items, truncated)?;
+                    self.walk_manifest(
+                        &sub,
+                        &rel_entry,
+                        depth + 1,
+                        include_ignored,
+                        ignore,
+                        items,
+                        truncated,
+                    )?;
                 }
             } else if regular(&m).is_ok() {
-                if ignore.is_ignored(&rel_entry, &name, false) {
+                if !include_ignored && ignore.is_ignored(&rel_entry, &name, false) {
                     continue;
                 }
                 if let Ok((sha, size, mtime_ms)) = self.hash_pinned(&item) {
@@ -1621,9 +1670,10 @@ impl FileAccess {
         &self,
         path: &str,
         paths: Option<&[String]>,
+        include_ignored: bool,
     ) -> Result<(Vec<u8>, usize, usize), String> {
         let Some(list) = paths else {
-            return self.archive_tar_gz(path);
+            return self.archive_tar_gz(path, include_ignored);
         };
         if list.len() > MAX_ARCHIVE_FILES {
             return Err(format!("paths exceeds max {MAX_ARCHIVE_FILES} files"));
@@ -2033,6 +2083,32 @@ impl FileAccess {
             _ => Err("action must be 'status', 'acquire', or 'release'".into()),
         }
     }
+
+    /// `.mcp-trash/` 내 최근 롤백 가능한 배치 ID(`batch-*`) 목록을 최신순으로 반환합니다.
+    pub fn recent_batches(&self, limit: usize) -> Vec<String> {
+        let Ok(trash) = scoped(
+            self.root.as_raw_fd(),
+            c".mcp-trash",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        ) else {
+            return Vec::new();
+        };
+        let Ok(mut entries) = DirStream::new(trash) else {
+            return Vec::new();
+        };
+        let mut batches = Vec::new();
+        while let Ok(Some(bytes)) = entries.next() {
+            if let Ok(name) = std::str::from_utf8(&bytes) {
+                if name.starts_with("batch-") {
+                    batches.push(name.to_owned());
+                }
+            }
+        }
+        batches.sort();
+        batches.reverse();
+        batches.truncate(limit);
+        batches
+    }
 }
 
 /// `workspace_apply_batch`의 단일 작업 명세입니다.
@@ -2180,6 +2256,11 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// `include_ignored=true`일 때도 항상 건너뛰는 내부/버전관리 보호 디렉터리입니다.
+fn is_always_protected_dir(name: &str) -> bool {
+    matches!(name, ".git" | ".mcp-trash")
 }
 
 /// 트리·검색·압축 시 기본적으로 건너뛸 대용량 빌드/캐시/버전관리 디렉터리인지 판별합니다.
@@ -2867,7 +2948,7 @@ mod tests {
         assert!(op.patch("src/sub/app.rs", "nonexistent", "x").is_err());
 
         // tree & search (.gitignore 존중 확인)
-        let tree = op.tree("", 6).unwrap();
+        let tree = op.tree("", 6, false).unwrap();
         assert!(tree.contains("src/sub/app.rs"));
         assert!(!tree.contains("debug.log"));
         assert!(tree.contains("ignored_dir/ (skipped)"));
@@ -2876,7 +2957,7 @@ mod tests {
         assert!(op.search("secret log", "").unwrap().contains("No matches"));
 
         // archive_tar_gz
-        let (gz, files, _) = op.archive_tar_gz("").unwrap();
+        let (gz, files, _) = op.archive_tar_gz("", false).unwrap();
         assert_eq!(files, 2); // .gitignore + src/sub/app.rs
         assert!(!gz.is_empty());
 

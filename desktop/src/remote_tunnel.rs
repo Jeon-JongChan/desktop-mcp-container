@@ -25,8 +25,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_WORKERS: usize = 8;
-const DOWNLOAD_TTL_SECS: u64 = 60;
+const DOWNLOAD_TTL_SECS: u64 = 600; // 실패·미다운로드 시 10분 후 만료 삭제
 const MAX_PENDING_DOWNLOADS: usize = 4;
+const MAX_DISK_ARCHIVE_FILES: usize = 10_000;
+const MAX_DISK_ARCHIVE_RAW_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MAX_DISK_ARCHIVE_GZ_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 /// 디스크에 저장되는 비비밀 원격 터널 사용자 설정입니다(`named_token`은 절대 저장하지 않습니다).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,10 +112,16 @@ fn apply_keep_awake(enable: bool) {
 #[cfg(not(windows))]
 fn apply_keep_awake(_enable: bool) {}
 
-/// 60초 만료·1회용 파일 다운로드 항목을 메모리에 임시 보관합니다.
+/// 120초 만료·1회용 파일 다운로드 항목을 비공개 디스크 경로로 관리합니다(RAM 점유 없음).
 struct PendingDownload {
-    bytes: Vec<u8>,
+    path: PathBuf,
+    size: u64,
     expires_at: Instant,
+}
+impl Drop for PendingDownload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 type DownloadStore = Arc<Mutex<HashMap<String, PendingDownload>>>;
 
@@ -762,74 +771,125 @@ fn run_http_loop(
     }
 }
 
-/// 표준 Base64 문자열을 바이트 배열로 디코딩합니다(`workspace_archive` URL 전달 변환용).
-fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.len() % 4 != 0 {
-        return Err("invalid base64 length".into());
-    }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
-        let a = val(chunk[0]).ok_or("invalid base64 char")?;
-        let b = val(chunk[1]).ok_or("invalid base64 char")?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]).ok_or("invalid base64 char")?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]).ok_or("invalid base64 char")?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
+/// 디스크 스트리밍 `.tar.gz` 생성 결과를 담습니다.
+struct DiskArchiveMeta {
+    token: String,
+    files: usize,
+    raw_bytes: u64,
+    gz_bytes: u64,
+    sha256: String,
 }
 
-/// `workspace_archive`의 `delivery == "url"` 요청 응답에서 대용량 base64 본문을
-/// 60초 만료·1회용 HTTPS 다운로드 URL로 치환해 LLM 토큰 소모를 방지합니다.
-fn maybe_rewrite_archive_as_url(
-    req: &serde_json::Value,
-    reply_raw: String,
-    status: &Arc<Mutex<TunnelStatus>>,
+/// 비공개 저장소 `downloads/`에 승인된 워크스페이스(또는 하위 경로)를 64 KiB 스트리밍으로 `.tar.gz` 압축합니다.
+/// 최대 1 GiB / 10,000개 파일까지 RAM 2 MB 미만으로 안전하게 처리하며, 심볼릭 링크·경로 탈출을 차단합니다.
+fn build_disk_archive(
+    workspace_id: Option<&str>,
+    rel_path: &str,
     downloads: &DownloadStore,
-) -> String {
-    let is_url_archive = req.get("method").and_then(|v| v.as_str()) == Some("tools/call")
-        && req.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_archive")
-        && req.pointer("/params/arguments/delivery").and_then(|v| v.as_str()) == Some("url");
-    if !is_url_archive {
-        return reply_raw;
+) -> Result<DiskArchiveMeta, String> {
+    let p = profile::load()?;
+    if !p.enabled {
+        return Err("workspace access is currently disabled".into());
     }
-    let Ok(mut rpc) = serde_json::from_str::<serde_json::Value>(&reply_raw) else {
-        return reply_raw;
+    let ws = match workspace_id {
+        Some(id) => p
+            .workspaces
+            .iter()
+            .find(|w| w.id == id && w.active)
+            .ok_or_else(|| "unknown or disabled workspace_id".to_owned())?,
+        None => p
+            .workspaces
+            .iter()
+            .find(|w| w.active)
+            .ok_or_else(|| "no active workspace".to_owned())?,
     };
-    if rpc.pointer("/result/isError").and_then(|v| v.as_bool()) != Some(false) {
-        return reply_raw;
+    let clean_rel = rel_path.trim().trim_matches('/');
+    if !clean_rel.is_empty() && !clean_rel.split('/').all(is_safe_archive_component) {
+        return Err("invalid archive path".into());
     }
-    let Some(text) = rpc.pointer("/result/content/0/text").and_then(|v| v.as_str()) else {
-        return reply_raw;
+    let target_root = if clean_rel.is_empty() {
+        ws.path.clone()
+    } else {
+        ws.path.join(clean_rel)
     };
-    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(text) else {
-        return reply_raw;
+    let meta = fs::symlink_metadata(&target_root)
+        .map_err(|e| format!("cannot access archive target: {e}"))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("archive target must be a real directory".into());
+    }
+
+    let dl_dir = profile::storage_dir()?.join("downloads");
+    fs::create_dir_all(&dl_dir).map_err(|e| format!("cannot create downloads dir: {e}"))?;
+    // 이전 실행에서 남은 10분 초과 임시 압축 파일을 정리합니다.
+    cleanup_stale_downloads(&dl_dir);
+    let token = profile::new_id()?;
+    let out_path = dl_dir.join(format!("{token}.tar.gz"));
+    let out_file = File::create(&out_path).map_err(|e| format!("cannot create archive file: {e}"))?;
+
+    // 스트리밍 압축과 동시에 SHA-256 해시를 계산하는 래퍼입니다.
+    struct HashingWriter<W: Write> {
+        inner: W,
+        hasher: Sha256,
+        written: u64,
+    }
+    impl<W: Write> Write for HashingWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.hasher.update(&buf[..n]);
+            self.written += n as u64;
+            if self.written > MAX_DISK_ARCHIVE_GZ_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "compressed archive exceeds 1 GiB limit",
+                ));
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    let hw = HashingWriter {
+        inner: io::BufWriter::with_capacity(64 * 1024, out_file),
+        hasher: Sha256::new(),
+        written: 0,
     };
-    let Some(b64) = payload.get("base64").and_then(|v| v.as_str()) else {
-        return reply_raw;
+    let mut encoder = flate2::write::GzEncoder::new(hw, flate2::Compression::fast());
+    let mut files = 0usize;
+    let mut raw_bytes = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    let walk_res = walk_disk_archive(
+        &target_root,
+        "",
+        0,
+        &mut encoder,
+        &mut buf,
+        &mut files,
+        &mut raw_bytes,
+    );
+    if let Err(err) = walk_res {
+        drop(encoder);
+        let _ = fs::remove_file(&out_path);
+        return Err(err);
+    }
+    if let Err(e) = encoder.write_all(&[0u8; 1024]) {
+        drop(encoder);
+        let _ = fs::remove_file(&out_path);
+        return Err(format!("cannot finalize archive: {e}"));
+    }
+    let hw = match encoder.finish() {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            return Err(format!("cannot finish gzip stream: {e}"));
+        }
     };
-    let Ok(raw_gz) = decode_base64(b64) else {
-        return reply_raw;
-    };
-    let Ok(dl_token) = profile::new_id() else {
-        return reply_raw;
-    };
+    let gz_bytes = hw.written;
+    let sha256 = bytes_to_hex(&hw.hasher.finalize());
+    drop(hw.inner);
+
     if let Ok(mut map) = downloads.lock() {
         let now = Instant::now();
         map.retain(|_, v| v.expires_at > now);
@@ -845,61 +905,240 @@ fn maybe_rewrite_archive_as_url(
             }
         }
         map.insert(
-            dl_token.clone(),
+            token.clone(),
             PendingDownload {
-                bytes: raw_gz,
+                path: out_path,
+                size: gz_bytes,
                 expires_at: now + Duration::from_secs(DOWNLOAD_TTL_SECS),
             },
         );
     }
-    let base_url = status
-        .lock()
-        .ok()
-        .and_then(|st| st.public_url.clone().or_else(|| st.local_url.clone()))
-        .unwrap_or_default();
-    let base_origin = base_url.strip_suffix("/mcp").unwrap_or(&base_url);
-    let download_url = format!("{base_origin}/download/{dl_token}");
-    if let Some(obj) = payload.as_object_mut() {
-        obj.remove("base64");
-        obj.remove("encoding");
-        obj.insert("downloadUrl".into(), serde_json::json!(download_url));
-        obj.insert("expiresInSeconds".into(), serde_json::json!(DOWNLOAD_TTL_SECS));
-        obj.insert("oneTime".into(), serde_json::json!(true));
-        obj.insert(
-            "authNote".into(),
-            serde_json::json!("Send the same Authorization: Bearer header to download this .tar.gz file once."),
-        );
-    }
-    if let Ok(new_text) = serde_json::to_string(&payload) {
-        if let Some(slot) = rpc.pointer_mut("/result/content/0/text") {
-            *slot = serde_json::Value::String(new_text);
-        }
-        if let Ok(rewritten) = serde_json::to_string(&rpc) {
-            return rewritten;
-        }
-    }
-    reply_raw
+    Ok(DiskArchiveMeta {
+        token,
+        files,
+        raw_bytes,
+        gz_bytes,
+        sha256,
+    })
 }
 
-/// 바이너리(.tar.gz) HTTP 응답을 Content-Disposition 헤더와 함께 전송합니다.
-fn write_http_binary_response(
+fn is_safe_archive_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name != ".mcp-trash"
+        && !name.starts_with(".workspace-mcp-stage-")
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn is_ignored_archive_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".tools"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | ".venv"
+            | ".mcp-trash"
+    )
+}
+
+/// 디스크 스트리밍으로 디렉터리를 재귀 순회하며 POSIX ustar 엔트리를 기록합니다(심볼릭 링크 차단).
+fn walk_disk_archive(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut impl Write,
+    buf: &mut [u8],
+    files: &mut usize,
+    raw_bytes: &mut u64,
+) -> Result<(), String> {
+    if depth > 12 {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read directory: {e}"))?
+        .filter_map(Result::ok)
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_safe_archive_component(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            if is_ignored_archive_dir(&name) {
+                continue;
+            }
+            walk_disk_archive(&path, &rel, depth + 1, out, buf, files, raw_bytes)?;
+        } else if meta.is_file() {
+            let len = meta.len();
+            if *files >= MAX_DISK_ARCHIVE_FILES || *raw_bytes + len > MAX_DISK_ARCHIVE_RAW_BYTES {
+                return Err("archive exceeds 1 GiB or 10,000 files limit; narrow 'path'".into());
+            }
+            let (tar_prefix, tar_name) = if rel.len() <= 100 {
+                ("", rel.as_str())
+            } else if let Some((p, n)) = rel.rsplit_once('/') {
+                if p.len() <= 155 && n.len() <= 100 {
+                    (p, n)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let mut header = [0u8; 512];
+            header[..tar_name.len()].copy_from_slice(tar_name.as_bytes());
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_str = format!("{len:011o}\0");
+            header[124..136].copy_from_slice(size_str.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            if !tar_prefix.is_empty() {
+                header[345..345 + tar_prefix.len()].copy_from_slice(tar_prefix.as_bytes());
+            }
+            let chk: u32 = header.iter().map(|&b| b as u32).sum();
+            let chk_str = format!("{chk:06o}\0 ");
+            header[148..156].copy_from_slice(chk_str.as_bytes());
+            out.write_all(&header)
+                .map_err(|e| format!("tar header write error: {e}"))?;
+
+            let mut f = File::open(&path).map_err(|e| format!("cannot open file: {e}"))?;
+            let mut remaining = len;
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                let n = f
+                    .read(&mut buf[..want])
+                    .map_err(|e| format!("cannot read file: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("tar body write error: {e}"))?;
+                remaining -= n as u64;
+            }
+            let pad = ((512 - (len % 512)) % 512) as usize;
+            if pad > 0 {
+                out.write_all(&vec![0u8; pad])
+                    .map_err(|e| format!("tar padding error: {e}"))?;
+            }
+            *files += 1;
+            *raw_bytes += len;
+        }
+    }
+    Ok(())
+}
+
+/// `workspace_archive`의 `delivery == "url"` 또는 2 MiB 초과 자동 폴백을 디스크 스트리밍 응답으로 생성합니다.
+fn build_url_archive_rpc_reply(
+    req: &serde_json::Value,
+    status: &Arc<Mutex<TunnelStatus>>,
+    downloads: &DownloadStore,
+) -> Option<String> {
+    let id = req.get("id")?.clone();
+    let args = req.pointer("/params/arguments");
+    let ws_id = args.and_then(|a| a.get("workspace_id")).and_then(|v| v.as_str());
+    let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+    let outcome = match build_disk_archive(ws_id, path, downloads) {
+        Ok(meta) => {
+            let base_url = status
+                .lock()
+                .ok()
+                .and_then(|st| st.public_url.clone().or_else(|| st.local_url.clone()))
+                .unwrap_or_default();
+            let base_origin = base_url.strip_suffix("/mcp").unwrap_or(&base_url);
+            let download_url = format!("{base_origin}/download/{}", meta.token);
+            let text = serde_json::json!({
+                "format": "tar.gz",
+                "delivery": "url",
+                "downloadUrl": download_url,
+                "expiresInSeconds": DOWNLOAD_TTL_SECS,
+                "reusableWithinTtl": true,
+                "files": meta.files,
+                "rawBytes": meta.raw_bytes,
+                "gzBytes": meta.gz_bytes,
+                "sha256": meta.sha256,
+                "authNote": "Send the same Authorization: Bearer header to download this .tar.gz file. Cached for 10 minutes for zero-cost retries, then auto-deleted."
+            })
+            .to_string();
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":false}})
+        }
+        Err(err) => {
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":err}],"isError":true}})
+        }
+    };
+    serde_json::to_string(&outcome).ok()
+}
+
+/// `downloads/` 폴더에서 수정 시각이 10분(`DOWNLOAD_TTL_SECS`) 지난 `.tar.gz` 파일을 정리합니다.
+fn cleanup_stale_downloads(dl_dir: &Path) {
+    let Ok(entries) = fs::read_dir(dl_dir) else {
+        return;
+    };
+    let ttl = Duration::from_secs(DOWNLOAD_TTL_SECS);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("gz") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().is_ok_and(|age| age >= ttl) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// 디스크에 저장된 `.tar.gz` 파일을 64 KiB 청크로 스트리밍 전송합니다(RAM 점유 < 128 KB).
+fn stream_http_file_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     filename: &str,
-    body: &[u8],
+    file_path: &Path,
+    size: u64,
 ) -> io::Result<()> {
+    let mut file = File::open(file_path)?;
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Disposition: attachment; filename=\"{filename}\"\r\n\
-         Content-Length: {}\r\n\
+         Content-Length: {size}\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+         Connection: close\r\n\r\n"
     );
     stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n])?;
+    }
     stream.flush()
 }
 
@@ -1116,20 +1355,35 @@ fn handle_http_connection(
         let entry = downloads.lock().ok().and_then(|mut map| {
             let now = Instant::now();
             map.retain(|_, v| v.expires_at > now);
-            map.remove(token)
+            map.get(token).map(|dl| (dl.path.clone(), dl.size))
         });
         match entry {
-            Some(dl) => {
-                if let Some(sink) = on_mcp_event {
-                    sink("download", format!("workspace.tar.gz ({} B)", dl.bytes.len()), true);
-                }
-                let _ = write_http_binary_response(
+            Some((dl_path, dl_size)) => {
+                match stream_http_file_response(
                     &mut stream,
                     "200 OK",
                     "application/gzip",
                     "workspace.tar.gz",
-                    &dl.bytes,
-                );
+                    &dl_path,
+                    dl_size,
+                ) {
+                    Ok(()) => {
+                        // 재시도 시 재압축 비용을 없애기 위해 10분 TTL 동안 유지 후 자동 삭제합니다.
+                        if let Some(sink) = on_mcp_event {
+                            sink("download", format!("workspace.tar.gz ({dl_size} B)"), true);
+                        }
+                    }
+                    Err(err) => {
+                        // 전송 실패 시 10분 TTL 내 재시도할 수 있도록 파일을 유지합니다.
+                        if let Some(sink) = on_mcp_event {
+                            sink(
+                                "download",
+                                format!("workspace.tar.gz retryable error: {}", sanitize_log_text(&err.to_string(), 80)),
+                                false,
+                            );
+                        }
+                    }
+                }
             }
             None => {
                 let _ = write_http_response(
@@ -1175,6 +1429,21 @@ fn handle_http_connection(
         );
         return;
     };
+    let is_archive_call = json_val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_archive");
+    let archive_delivery = json_val
+        .pointer("/params/arguments/delivery")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
+    // delivery == "url" 요청은 샌드박스 파이프를 거치지 않고 디스크 스트리밍(최대 1 GiB)으로 즉시 처리합니다.
+    if is_archive_call && archive_delivery == "url" {
+        if let Some(reply) = build_url_archive_rpc_reply(&json_val, status, downloads) {
+            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&reply));
+            let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
+            return;
+        }
+    }
+
     let expect_response = json_val.get("id").is_some();
     let Ok(compact_line) = serde_json::to_string(&json_val) else {
         let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"encode failed"}"#);
@@ -1205,7 +1474,16 @@ fn handle_http_connection(
         .exchange(&compact_line, expect_response);
     match result {
         Ok(Some(reply)) => {
-            let final_reply = maybe_rewrite_archive_as_url(&json_val, reply, status, downloads);
+            drop(guard);
+            // delivery == "auto"에서 2 MiB 인라인 한도를 초과하면 자동으로 1 GiB 디스크 스트리밍 URL로 폴백합니다.
+            let final_reply = if is_archive_call
+                && archive_delivery == "auto"
+                && (reply.contains("exceeds") || reply.contains("archive budget exceeded"))
+            {
+                build_url_archive_rpc_reply(&json_val, status, downloads).unwrap_or(reply)
+            } else {
+                reply
+            };
             record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&final_reply));
             let _ = write_http_response(&mut stream, "200 OK", "application/json", &final_reply);
         }

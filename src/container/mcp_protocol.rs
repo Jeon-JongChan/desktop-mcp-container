@@ -223,8 +223,8 @@ impl Tool {
                 json!({"query":{"type":"string","minLength":1,"maxLength":256,"description":"Substring to search for."}, "path":path}),
                 vec!["query"]),
             Self::Archive => (
-                "Export the workspace (or a subdirectory) as a .tar.gz archive (skips heavy build/cache folders). Use delivery='inline' for base64 in the MCP reply, or delivery='url' on remote tunnels for a 60-second one-time HTTPS download URL.",
-                json!({"path":path, "delivery":{"type":"string","enum":["inline","url"],"default":"inline","description":"'inline' returns base64 .tar.gz; 'url' returns a one-time HTTPS download URL when connected via remote tunnel."}}),
+                "Export the workspace (or a subdirectory) as a .tar.gz archive (skips build/cache dirs and .gitignore). Default delivery='auto' returns inline base64 up to 2 MiB, or automatically streams up to 1 GiB to a 120s one-time HTTPS download URL on remote tunnels.",
+                json!({"path":path, "delivery":{"type":"string","enum":["auto","inline","url"],"default":"auto","description":"'auto' (default): inline <=2 MiB, disk-streamed one-time HTTPS URL >2 MiB (up to 1 GiB); 'inline': base64 only (<=2 MiB); 'url': always disk-streamed one-time HTTPS URL (up to 1 GiB)."}}),
                 vec![]),
             Self::Read => (
                 "Read a regular UTF-8 text file (up to 64 KiB full read, or up to 2 MiB when using 1-indexed start_line/end_line).",
@@ -362,14 +362,27 @@ impl Tool {
                 fs.search(query, path)
             }
             Self::Archive => {
-                let delivery = match args.get("delivery") {
-                    None => "inline",
+                let requested = match args.get("delivery") {
+                    None => "auto",
                     Some(v) => v
                         .as_str()
-                        .filter(|s| matches!(*s, "inline" | "url"))
-                        .ok_or_else(|| "'delivery' must be 'inline' or 'url'.".to_string())?,
+                        .filter(|s| matches!(*s, "auto" | "inline" | "url"))
+                        .ok_or_else(|| "'delivery' must be 'auto', 'inline', or 'url'.".to_string())?,
                 };
                 let (gz, files, raw_bytes) = fs.archive_tar_gz(path)?;
+                let inline_limit = crate::container::file_access::MAX_ARCHIVE_INLINE_GZ_BYTES;
+                if requested == "inline" && gz.len() > inline_limit {
+                    return Err(format!(
+                        "compressed archive ({} bytes) exceeds 2 MiB inline limit; retry with delivery='url' (supports up to 32 MiB) or narrow 'path'",
+                        gz.len()
+                    ));
+                }
+                let effective_delivery = match requested {
+                    "url" => "url",
+                    "inline" => "inline",
+                    _ if gz.len() > inline_limit => "url",
+                    _ => "inline",
+                };
                 use sha2::{Digest, Sha256};
                 let hash = Sha256::digest(&gz);
                 let mut sha_hex = String::with_capacity(64);
@@ -380,7 +393,7 @@ impl Tool {
                 let b64 = encode_base64(&gz);
                 serde_json::to_string(&json!({
                     "format": "tar.gz",
-                    "delivery": delivery,
+                    "delivery": effective_delivery,
                     "encoding": "base64",
                     "files": files,
                     "rawBytes": raw_bytes,

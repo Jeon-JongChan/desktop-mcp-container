@@ -40,6 +40,7 @@ const MAX_SEARCH_FILES: usize = 800;
 const MAX_ARCHIVE_FILES: usize = 500;
 const MAX_ARCHIVE_RAW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARCHIVE_GZ_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ARCHIVE_INLINE_GZ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PATH: usize = 4095;
 const MAX_NAME: usize = 255;
 const NO_XDEV: u64 = 0x01;
@@ -1219,7 +1220,8 @@ impl FileAccess {
             .map_err(|e| context("cannot finish gzip stream", e))?;
         if gz.len() > MAX_ARCHIVE_GZ_BYTES {
             return Err(format!(
-                "compressed archive exceeds {} bytes limit; narrow 'path' to a subdirectory",
+                "compressed archive ({} bytes) exceeds {} bytes limit; narrow 'path' to a smaller subdirectory",
+                gz.len(),
                 MAX_ARCHIVE_GZ_BYTES
             ));
         }

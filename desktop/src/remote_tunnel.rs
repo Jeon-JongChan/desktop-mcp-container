@@ -201,6 +201,7 @@ struct HttpHead {
     method: String,
     path: String,
     auth_header: Option<String>,
+    session_id: Option<String>,
     content_length: u64,
     upload_offset: Option<u64>,
     upload_final: Option<bool>,
@@ -249,10 +250,13 @@ impl TunnelStatus {
 }
 
 /// 프로필 모드 stdio 자식 프로세스(workspace-mcp-manager --profile-id default) 1개를 관리합니다.
+/// 다중 원격 클라이언트(Dot 여러 대)가 동시에 접속할 수 있도록 최초 `initialize` 응답과 `ready` 상태를 캐시합니다.
 struct StdioSession {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    initialized_result: Option<serde_json::Value>,
+    ready: bool,
 }
 
 impl StdioSession {
@@ -280,6 +284,8 @@ impl StdioSession {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            initialized_result: None,
+            ready: false,
         })
     }
 
@@ -2713,11 +2719,29 @@ fn sanitize_log_text(raw: &str, max_chars: usize) -> String {
     cleaned.trim().to_owned()
 }
 
+/// `Mcp-Session-Id`에서 안전한 앞 6자리 영숫자를 추출해 활동 로그용 세션 태그(`"[#a1b2c3] "`)를 만듭니다.
+fn short_session_tag(session_id: Option<&str>) -> String {
+    let Some(raw) = session_id else {
+        return String::new();
+    };
+    let short: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect();
+    if short.is_empty() {
+        String::new()
+    } else {
+        format!("[#{short}] ")
+    }
+}
+
 /// MCP JSON-RPC 요청/응답을 검사해 접속(`initialize`), 변경 작업(`write`/`patch`/`mkdir`/`move`/`trash`),
-/// 또는 실패·거부된 호출만 선별하여 활동 이력으로 기록합니다(단순 조회 성공은 제외).
+/// 또는 실패·거부된 호출만 선별하여 활동 이력으로 기록합니다(단순 조회 성공은 제외, 세션 ID 태그 포함).
 fn record_selective_mcp_event(
     sink: Option<&McpEventSink>,
     aliases: &Arc<Mutex<HashMap<String, String>>>,
+    session_id: Option<&str>,
     req: &serde_json::Value,
     reply_raw: Option<&str>,
 ) {
@@ -2749,6 +2773,7 @@ fn record_selective_mcp_event(
         })
         .map(|s| sanitize_log_text(s, 100));
 
+    let sid_prefix = short_session_tag(session_id);
     match method {
         "initialize" => {
             let name = req
@@ -2763,9 +2788,9 @@ fn record_selective_mcp_event(
                 .map(|s| sanitize_log_text(s, 24))
                 .unwrap_or_default();
             let mut summary = if ver.is_empty() {
-                name
+                format!("{sid_prefix}{name}")
             } else {
-                format!("{name} ({ver})")
+                format!("{sid_prefix}{name} ({ver})")
             };
             if let Some(err) = err_detail {
                 summary.push_str(&format!(" · {err}"));
@@ -2854,15 +2879,15 @@ fn record_selective_mcp_event(
                 }
             };
             let summary = match err_detail {
-                Some(err) => format!("{target} · {err}"),
-                None => target,
+                Some(err) => format!("{sid_prefix}{target} · {err}"),
+                None => format!("{sid_prefix}{target}"),
             };
             sink(kind, summary, ok);
         }
         _ if !ok => {
             let summary = match err_detail {
-                Some(err) => format!("{method} · {err}"),
-                None => method.to_owned(),
+                Some(err) => format!("{sid_prefix}{method} · {err}"),
+                None => format!("{sid_prefix}{method}"),
             };
             sink("error", summary, false);
         }
@@ -2899,6 +2924,7 @@ fn handle_http_connection(
         method,
         path,
         auth_header,
+        session_id: req_session_id,
         content_length,
         upload_offset,
         upload_final,
@@ -3193,13 +3219,11 @@ fn handle_http_connection(
     }
 
     if method == "DELETE" {
-        if let Ok(mut guard) = session.lock() {
-            if let Some(s) = guard.take() {
-                s.close();
-            }
-        }
+        // 다중 원격 클라이언트(Dot 여러 대)가 공유 컨테이너를 동시에 사용할 수 있으므로
+        // 단일 클라이언트의 DELETE /mcp는 공유 컨테이너를 종료하지 않고 논리 세션 종료만 기록합니다.
         if let Some(sink) = on_mcp_event {
-            sink("disconnect", "DELETE /mcp".into(), true);
+            let sid_tag = short_session_tag(req_session_id.as_deref());
+            sink("disconnect", format!("{sid_tag}DELETE /mcp"), true);
         }
         let _ = write_http_response(&mut stream, "200 OK", "application/json", r#"{"closed":true}"#);
         return;
@@ -3243,7 +3267,7 @@ fn handle_http_connection(
     // delivery == "url" 요청은 샌드박스 파이프를 거치지 않고 디스크 스트리밍(최대 1 GiB)으로 즉시 처리합니다.
     if is_archive_call && archive_delivery == "url" {
         if let Some(reply) = build_url_archive_rpc_reply(&json_val, status, downloads) {
-            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&reply));
+            record_selective_mcp_event(on_mcp_event, aliases, req_session_id.as_deref(), &json_val, Some(&reply));
             let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
             return;
         }
@@ -3256,7 +3280,7 @@ fn handle_http_connection(
         .unwrap_or("url");
     if is_upload_call && upload_delivery == "url" {
         if let Some(reply) = build_url_upload_rpc_reply(&json_val, status, uploads) {
-            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&reply));
+            record_selective_mcp_event(on_mcp_event, aliases, req_session_id.as_deref(), &json_val, Some(&reply));
             let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
             return;
         }
@@ -3265,7 +3289,7 @@ fn handle_http_connection(
         && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_apply_archive");
     if is_apply_archive_call {
         if let Some(reply) = build_apply_archive_rpc_reply(&json_val, status, archive_applies, idempotency) {
-            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&reply));
+            record_selective_mcp_event(on_mcp_event, aliases, req_session_id.as_deref(), &json_val, Some(&reply));
             let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
             return;
         }
@@ -3279,6 +3303,7 @@ fn handle_http_connection(
         }
     }
 
+    let rpc_method = json_val.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let expect_response = json_val.get("id").is_some();
     let Ok(compact_line) = serde_json::to_string(&json_val) else {
         let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"encode failed"}"#);
@@ -3303,12 +3328,53 @@ fn handle_http_connection(
         }
     }
 
+    // 멀티 클라이언트 지원: 이미 초기화된 컨테이너 세션에 두 번째 이후 클라이언트가
+    // `initialize` 또는 `notifications/initialized`를 보내면 중복 전달하지 않고 즉시 응답합니다.
+    if rpc_method == "initialize" {
+        if let Some(reply) = guard
+            .as_ref()
+            .and_then(|s| s.initialized_result.as_ref())
+            .and_then(|cached| build_cached_initialize_reply(&json_val, cached))
+        {
+            drop(guard);
+            let logical_sid = profile::new_id().ok();
+            record_selective_mcp_event(on_mcp_event, aliases, logical_sid.as_deref(), &json_val, Some(&reply));
+            let _ = write_http_response_with_session(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &reply,
+                logical_sid.as_deref(),
+            );
+            return;
+        }
+    } else if rpc_method == "notifications/initialized"
+        && !expect_response
+        && guard.as_ref().is_some_and(|s| s.ready)
+    {
+        drop(guard);
+        record_selective_mcp_event(on_mcp_event, aliases, req_session_id.as_deref(), &json_val, None);
+        let _ = write_http_response(&mut stream, "202 Accepted", "text/plain", "");
+        return;
+    }
+
     let result = guard
         .as_mut()
         .expect("session initialized")
         .exchange(&compact_line, expect_response);
     match result {
         Ok(Some(reply)) => {
+            let mut issued_sid = None;
+            if rpc_method == "initialize" {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&reply) {
+                    if let Some(res) = v.get("result") {
+                        if let Some(s) = guard.as_mut() {
+                            s.initialized_result = Some(res.clone());
+                        }
+                        issued_sid = profile::new_id().ok();
+                    }
+                }
+            }
             drop(guard);
             let is_status_call = json_val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
                 && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_status");
@@ -3323,11 +3389,24 @@ fn handle_http_connection(
             } else {
                 reply
             };
-            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&final_reply));
-            let _ = write_http_response(&mut stream, "200 OK", "application/json", &final_reply);
+            let log_sid = issued_sid.as_deref().or(req_session_id.as_deref());
+            record_selective_mcp_event(on_mcp_event, aliases, log_sid, &json_val, Some(&final_reply));
+            let _ = write_http_response_with_session(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &final_reply,
+                issued_sid.as_deref(),
+            );
         }
         Ok(None) => {
-            record_selective_mcp_event(on_mcp_event, aliases, &json_val, None);
+            if rpc_method == "notifications/initialized" {
+                if let Some(s) = guard.as_mut() {
+                    s.ready = true;
+                }
+            }
+            drop(guard);
+            record_selective_mcp_event(on_mcp_event, aliases, req_session_id.as_deref(), &json_val, None);
             let _ = write_http_response(&mut stream, "202 Accepted", "text/plain", "");
         }
         Err(err) => {
@@ -3374,6 +3453,7 @@ fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
 
     let mut content_length = 0u64;
     let mut auth_header = None;
+    let mut session_id = None;
     let mut upload_offset = None;
     let mut upload_final = None;
     for line in lines {
@@ -3385,6 +3465,11 @@ fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
                 content_length = v.trim().parse::<u64>().map_err(|_| "invalid content-length")?;
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("mcp-session-id") {
+                let s = v.trim();
+                if !s.is_empty() && s.len() <= 128 {
+                    session_id = Some(s.to_owned());
+                }
             } else if k.eq_ignore_ascii_case("x-upload-offset") {
                 upload_offset = Some(v.trim().parse::<u64>().map_err(|_| "invalid x-upload-offset")?);
             } else if k.eq_ignore_ascii_case("x-upload-final") {
@@ -3396,6 +3481,7 @@ fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
         method,
         path,
         auth_header,
+        session_id,
         content_length,
         upload_offset,
         upload_final,
@@ -3439,6 +3525,20 @@ fn enrich_status_reply_with_jobs(reply_raw: &str, jobs: &JobStore) -> Option<Str
     serde_json::to_string(&rpc).ok()
 }
 
+/// 이미 초기화된 컨테이너 세션에 대해 두 번째 이후 클라이언트의 `initialize` 요청 응답을 합성합니다.
+fn build_cached_initialize_reply(
+    req: &serde_json::Value,
+    cached_result: &serde_json::Value,
+) -> Option<String> {
+    let id = req.get("id")?;
+    let reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": cached_result
+    });
+    serde_json::to_string(&reply).ok()
+}
+
 // CORS 헤더를 포함한 HTTP/1.1 응답을 전송합니다.
 fn write_http_response(
     stream: &mut TcpStream,
@@ -3446,12 +3546,29 @@ fn write_http_response(
     content_type: &str,
     body: &str,
 ) -> io::Result<()> {
+    write_http_response_with_session(stream, status, content_type, body, None)
+}
+
+// 선택적 `Mcp-Session-Id` 헤더와 CORS 헤더를 포함한 HTTP/1.1 응답을 전송합니다.
+fn write_http_response_with_session(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    session_id: Option<&str>,
+) -> io::Result<()> {
+    let sid_line = match session_id {
+        Some(sid) => format!("Mcp-Session-Id: {sid}\r\n"),
+        None => String::new(),
+    };
     let response = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
+         {sid_line}\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, X-Upload-Offset, X-Upload-Final\r\n\
+         Access-Control-Expose-Headers: Mcp-Session-Id\r\n\
          Access-Control-Allow-Methods: POST, PUT, GET, DELETE, OPTIONS\r\n\
          Connection: close\r\n\r\n{}",
         body.len(),
@@ -3767,5 +3884,26 @@ mod tests {
             .args(["/C", "rmdir", link_path.to_str().unwrap()])
             .output();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cached_initialize_reply_supports_multiple_remote_clients() {
+        let cached = serde_json::json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "desktop-workspace-mcp", "version": "0.2.0" }
+        });
+        let req2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "dot-client-2",
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "dot-2", "version": "1" } }
+        });
+        let raw = build_cached_initialize_reply(&req2, &cached).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["id"], "dot-client-2");
+        assert_eq!(parsed["result"]["serverInfo"]["name"], "desktop-workspace-mcp");
+        assert_eq!(short_session_tag(Some("a1b2c3d4e5f6")), "[#a1b2c3] ");
+        assert_eq!(short_session_tag(None), "");
     }
 }

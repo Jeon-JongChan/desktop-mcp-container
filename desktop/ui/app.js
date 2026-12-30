@@ -56,6 +56,9 @@
     trash: "log.mcpTrash",
     download: "log.mcpDownload",
     upload: "log.mcpUpload",
+    batch: "log.mcpBatch",
+    rollback: "log.mcpRollback",
+    lock: "log.mcpLock",
     error: "log.mcpError",
   }[kind] || "log.mcpError");
   const safeEvents = (s) => s ? s.events.slice(0, 128).map((e) => ({

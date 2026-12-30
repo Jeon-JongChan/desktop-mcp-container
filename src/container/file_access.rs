@@ -31,6 +31,9 @@ use std::path::{Component, Path};
 
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_RANGE_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HASH_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MANIFEST_ENTRIES: usize = 2000;
+const MAX_BATCH_OPS: usize = 500;
 const MAX_GITIGNORE_BYTES: usize = 32 * 1024;
 const MAX_ENTRIES: usize = 256;
 const MAX_TREE_ENTRIES: usize = 1000;
@@ -223,13 +226,14 @@ fn preserve_access(stage: &File, source: &Metadata) -> Result<(), String> {
 
 /// 워크스페이스 내부 경로 컴포넌트로 안전한 일반 파일/폴더명인지 검증합니다.
 /// `.agents`, `.tools`, `.gitignore` 등 일반 점(`.`) 경로는 허용하되,
-/// 상위 탐색(`.`/`..`), 내부 임시 스테이징 파일, `.mcp-trash`, Windows 예약어는 차단합니다.
+/// 상위 탐색(`.`/`..`), 내부 임시 스테이징 파일, `.mcp-trash`, `.mcp-lock`, Windows 예약어는 차단합니다.
 fn portable_name(name: &str) -> bool {
     if name.is_empty()
         || name.len() > MAX_NAME
         || name == "."
         || name == ".."
         || name == ".mcp-trash"
+        || name == ".mcp-lock"
         || name.starts_with(".workspace-mcp-stage-")
         || name.ends_with(['.', ' '])
         || name.chars().any(|c| {
@@ -1412,6 +1416,684 @@ impl FileAccess {
             Err(_) => GitIgnore::default(),
         }
     }
+
+    /// 단일 일반 파일의 SHA-256 16진수 해시를 스트리밍으로 계산합니다(파일이 없으면 `Ok(None)`).
+    pub fn sha256_of_path(&self, path: &str) -> Result<Option<String>, String> {
+        let rel = relative(path, false)?;
+        let pin = match scoped(self.root.as_raw_fd(), &rel, PIN) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(context("cannot inspect file for hash", e)),
+        };
+        let (sha, _, _) = self.hash_pinned(&pin)?;
+        Ok(Some(sha))
+    }
+
+    /// 조건부 쓰기(`expected_sha256`)를 검증합니다. 빈 문자열 `""`은 "파일이 아직 없어야 함"을 의미합니다.
+    pub fn check_expected_sha256(&self, path: &str, expected: Option<&str>) -> Result<(), String> {
+        let Some(exp) = expected else {
+            return Ok(());
+        };
+        let actual = self.sha256_of_path(path)?;
+        if exp.is_empty() {
+            if actual.is_some() {
+                return Err(format!("conflict on '{path}': expected missing file, but file already exists"));
+            }
+            return Ok(());
+        }
+        let exp_norm = exp.trim().to_ascii_lowercase();
+        match actual {
+            Some(ref cur) if cur == &exp_norm => Ok(()),
+            Some(cur) => Err(format!(
+                "conflict on '{path}': expected_sha256={exp_norm}, actual={cur}"
+            )),
+            None => Err(format!(
+                "conflict on '{path}': expected_sha256={exp_norm}, actual=missing"
+            )),
+        }
+    }
+
+    /// 고정된 일반 파일 디스크립터에서 64 KiB 스트리밍으로 `(sha256_hex, size, mtime_ms)`를 계산합니다.
+    fn hash_pinned(&self, pin: &File) -> Result<(String, u64, u64), String> {
+        use sha2::{Digest, Sha256};
+        let m = metadata(pin)?;
+        regular(&m)?;
+        if m.len() > MAX_HASH_FILE_BYTES {
+            return Err(format!("file exceeds {MAX_HASH_FILE_BYTES}-byte hash limit"));
+        }
+        let mut f = reopen(&self.proc_fds, pin, libc::O_RDONLY)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = f.read(&mut buf).map_err(|e| context("cannot hash file", e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
+            if total > MAX_HASH_FILE_BYTES {
+                return Err(format!("file exceeds {MAX_HASH_FILE_BYTES}-byte hash limit"));
+            }
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let mtime_ms = (m.mtime().max(0) as u64) * 1000 + (m.mtime_nsec().max(0) as u64) / 1_000_000;
+        Ok((hex, total, mtime_ms))
+    }
+
+    /// 개별/선별 `paths` 또는 디렉터리 전체의 `{ path, kind, size, mtimeMs, sha256 }` 매니페스트를 반환합니다.
+    pub fn hash_manifest(
+        &self,
+        path: &str,
+        paths: Option<&[String]>,
+    ) -> Result<serde_json::Value, String> {
+        let mut items = Vec::new();
+        let mut truncated = false;
+        if let Some(list) = paths {
+            if list.len() > MAX_MANIFEST_ENTRIES {
+                return Err(format!("paths exceeds max {MAX_MANIFEST_ENTRIES} entries"));
+            }
+            for p in list {
+                let rel = relative(p, false)?;
+                match scoped(self.root.as_raw_fd(), &rel, PIN) {
+                    Ok(pin) => {
+                        let m = metadata(&pin)?;
+                        if m.is_dir() {
+                            items.push(serde_json::json!({
+                                "path": p,
+                                "kind": "dir",
+                                "size": 0,
+                                "mtimeMs": (m.mtime().max(0) as u64) * 1000,
+                                "sha256": null
+                            }));
+                        } else if regular(&m).is_ok() {
+                            let (sha, size, mtime_ms) = self.hash_pinned(&pin)?;
+                            items.push(serde_json::json!({
+                                "path": p,
+                                "kind": "file",
+                                "size": size,
+                                "mtimeMs": mtime_ms,
+                                "sha256": sha
+                            }));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        items.push(serde_json::json!({
+                            "path": p,
+                            "kind": "missing",
+                            "size": 0,
+                            "mtimeMs": 0,
+                            "sha256": null
+                        }));
+                    }
+                    Err(e) => return Err(context("cannot stat path", e)),
+                }
+            }
+        } else {
+            let rel = relative(path, true)?;
+            let root_dir = scoped(
+                self.root.as_raw_fd(),
+                &rel,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+            .map_err(|e| context("cannot open directory for manifest", e))?;
+            let ignore = self.load_gitignore();
+            let prefix = if path.is_empty() || path == "." {
+                ""
+            } else {
+                path.trim_end_matches('/')
+            };
+            self.walk_manifest(&root_dir, prefix, 0, &ignore, &mut items, &mut truncated)?;
+        }
+        Ok(serde_json::json!({
+            "count": items.len(),
+            "truncated": truncated,
+            "entries": items
+        }))
+    }
+
+    /// 디렉터리를 재귀 순회하며 일반 파일들의 SHA-256 매니페스트를 수집합니다.
+    fn walk_manifest(
+        &self,
+        dir: &File,
+        prefix: &str,
+        depth: usize,
+        ignore: &GitIgnore,
+        items: &mut Vec<serde_json::Value>,
+        truncated: &mut bool,
+    ) -> Result<(), String> {
+        if depth > MAX_TREE_DEPTH {
+            return Ok(());
+        }
+        let names = read_sorted_portable_names(dir)?;
+        for name in names {
+            if items.len() >= MAX_MANIFEST_ENTRIES {
+                *truncated = true;
+                return Ok(());
+            }
+            let c_name = CString::new(name.as_str()).expect("portable name");
+            let item = match scoped(dir.as_raw_fd(), &c_name, PIN) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let Ok(m) = metadata(&item) else { continue };
+            let rel_entry = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if m.is_dir() {
+                if is_default_ignored_dir(&name) || ignore.is_ignored(&rel_entry, &name, true) {
+                    continue;
+                }
+                if let Ok(sub) = scoped(
+                    dir.as_raw_fd(),
+                    &c_name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                ) {
+                    self.walk_manifest(&sub, &rel_entry, depth + 1, ignore, items, truncated)?;
+                }
+            } else if regular(&m).is_ok() {
+                if ignore.is_ignored(&rel_entry, &name, false) {
+                    continue;
+                }
+                if let Ok((sha, size, mtime_ms)) = self.hash_pinned(&item) {
+                    items.push(serde_json::json!({
+                        "path": rel_entry,
+                        "kind": "file",
+                        "size": size,
+                        "mtimeMs": mtime_ms,
+                        "sha256": sha
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 지정된 선별 `paths` 목록(또는 `None`이면 디렉터리 전체)을 POSIX ustar `.tar.gz`로 압축합니다.
+    pub fn archive_tar_gz_filtered(
+        &self,
+        path: &str,
+        paths: Option<&[String]>,
+    ) -> Result<(Vec<u8>, usize, usize), String> {
+        let Some(list) = paths else {
+            return self.archive_tar_gz(path);
+        };
+        if list.len() > MAX_ARCHIVE_FILES {
+            return Err(format!("paths exceeds max {MAX_ARCHIVE_FILES} files"));
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut file_count = 0usize;
+        let mut total_raw = 0usize;
+        for rel_str in list {
+            let rel = relative(rel_str, false)?;
+            let item = scoped(self.root.as_raw_fd(), &rel, PIN)
+                .map_err(|e| context("cannot locate archive entry", e))?;
+            let m = metadata(&item)?;
+            regular(&m)?;
+            let len = m.len() as usize;
+            if total_raw + len > MAX_ARCHIVE_RAW_BYTES {
+                return Err(format!(
+                    "archive budget exceeded (max {MAX_ARCHIVE_RAW_BYTES} raw bytes)"
+                ));
+            }
+            let file = reopen(&self.proc_fds, &item, libc::O_RDONLY)?;
+            let mut data = Vec::with_capacity(len.min(64 * 1024));
+            (&file)
+                .take((MAX_ARCHIVE_RAW_BYTES - total_raw + 1) as u64)
+                .read_to_end(&mut data)
+                .map_err(|e| context("cannot read file for archive", e))?;
+            write_ustar_entry(&mut encoder, rel_str, &data, m.mode() & 0o777)?;
+            file_count += 1;
+            total_raw += data.len();
+        }
+        encoder
+            .write_all(&[0u8; 1024])
+            .map_err(|e| context("cannot finalize tar archive", e))?;
+        let gz = encoder
+            .finish()
+            .map_err(|e| context("cannot finish gzip stream", e))?;
+        if gz.len() > MAX_ARCHIVE_GZ_BYTES {
+            return Err(format!(
+                "compressed archive ({} bytes) exceeds {} bytes limit",
+                gz.len(),
+                MAX_ARCHIVE_GZ_BYTES
+            ));
+        }
+        Ok((gz, file_count, total_raw))
+    }
+
+    /// 다중 파일 작업(`mkdir`/`write`/`patch`/`move`/`trash`)을 사전 검증·백업·실패 자동 롤백과 함께 일괄 적용합니다.
+    pub fn apply_batch(
+        &self,
+        ops: &[BatchOp],
+        dry_run: bool,
+    ) -> Result<serde_json::Value, String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        if ops.is_empty() || ops.len() > MAX_BATCH_OPS {
+            return Err(format!("operations must contain 1..={MAX_BATCH_OPS} items"));
+        }
+        // 1단계: 모든 경로 형식과 expected_sha256 사전 조건을 검사해 충돌 목록을 수집합니다.
+        let mut conflicts = Vec::new();
+        for (idx, op) in ops.iter().enumerate() {
+            let check = match op {
+                BatchOp::Mkdir { path } => relative(path, false).map(|_| ()),
+                BatchOp::Write {
+                    path,
+                    expected_sha256,
+                    ..
+                } => relative(path, false)
+                    .map(|_| ())
+                    .and_then(|_| self.check_expected_sha256(path, expected_sha256.as_deref())),
+                BatchOp::Patch {
+                    path,
+                    expected_sha256,
+                    ..
+                } => relative(path, false)
+                    .map(|_| ())
+                    .and_then(|_| self.check_expected_sha256(path, expected_sha256.as_deref())),
+                BatchOp::Move {
+                    from,
+                    to,
+                    expected_sha256,
+                } => relative(from, false)
+                    .and_then(|_| relative(to, false))
+                    .map(|_| ())
+                    .and_then(|_| self.check_expected_sha256(from, expected_sha256.as_deref())),
+                BatchOp::Trash {
+                    path,
+                    expected_sha256,
+                } => relative(path, false)
+                    .map(|_| ())
+                    .and_then(|_| self.check_expected_sha256(path, expected_sha256.as_deref())),
+            };
+            if let Err(reason) = check {
+                conflicts.push(serde_json::json!({ "index": idx, "reason": reason }));
+            }
+        }
+        if dry_run || !conflicts.is_empty() {
+            return Ok(serde_json::json!({
+                "dryRun": dry_run,
+                "ok": conflicts.is_empty(),
+                "applied": 0,
+                "batchId": null,
+                "conflicts": conflicts
+            }));
+        }
+
+        // 2단계: `.mcp-trash/batch-<id>/` 백업 디렉터리를 생성하고 각 작업을 백업 후 순차 실행합니다.
+        let batch_id = build_batch_id();
+        let trash_dir = self.open_or_create_trash_dir()?;
+        let c_batch = CString::new(batch_id.as_str()).expect("batch id");
+        let rc = unsafe { libc::mkdirat(trash_dir.as_raw_fd(), c_batch.as_ptr(), 0o700) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(context("cannot create batch backup dir", err));
+            }
+        }
+        let batch_dir = scoped(trash_dir.as_raw_fd(), &c_batch, PIN_DIR)
+            .map_err(|e| context("cannot pin batch backup dir", e))?;
+
+        let mut undo_log: Vec<UndoEntry> = Vec::with_capacity(ops.len());
+        let mut results = Vec::with_capacity(ops.len());
+
+        for (idx, op) in ops.iter().enumerate() {
+            let step_res: Result<String, String> = (|| match op {
+                BatchOp::Mkdir { path } => {
+                    self.mkdir(path)?;
+                    Ok(format!("mkdir:{path}"))
+                }
+                BatchOp::Write {
+                    path,
+                    content,
+                    replace,
+                    ..
+                } => {
+                    let existed = self.sha256_of_path(path)?.is_some();
+                    let backup_name = if existed {
+                        Some(self.backup_file_into(&batch_dir, path, idx)?)
+                    } else {
+                        None
+                    };
+                    self.write(path, content, *replace)?;
+                    undo_log.push(UndoEntry {
+                        kind: if existed { "restore" } else { "remove_new" }.into(),
+                        path: path.clone(),
+                        from: None,
+                        backup_file: backup_name,
+                    });
+                    Ok(format!("write:{path}"))
+                }
+                BatchOp::Patch {
+                    path,
+                    old_text,
+                    new_text,
+                    ..
+                } => {
+                    let backup_name = self.backup_file_into(&batch_dir, path, idx)?;
+                    self.patch(path, old_text, new_text)?;
+                    undo_log.push(UndoEntry {
+                        kind: "restore".into(),
+                        path: path.clone(),
+                        from: None,
+                        backup_file: Some(backup_name),
+                    });
+                    Ok(format!("patch:{path}"))
+                }
+                BatchOp::Move { from, to, .. } => {
+                    self.move_file(from, to)?;
+                    undo_log.push(UndoEntry {
+                        kind: "unmove".into(),
+                        path: to.clone(),
+                        from: Some(from.clone()),
+                        backup_file: None,
+                    });
+                    Ok(format!("move:{from}->{to}"))
+                }
+                BatchOp::Trash { path, .. } => {
+                    let backup_name = self.backup_file_into(&batch_dir, path, idx)?;
+                    let _ = self.trash(path)?;
+                    undo_log.push(UndoEntry {
+                        kind: "restore".into(),
+                        path: path.clone(),
+                        from: None,
+                        backup_file: Some(backup_name),
+                    });
+                    Ok(format!("trash:{path}"))
+                }
+            })();
+
+            match step_res {
+                Ok(summary) => results.push(summary),
+                Err(err) => {
+                    // 3단계: 중간 실패 시 이미 반영된 작업을 역순으로 즉시 원복합니다.
+                    let rollback_errs = self.unwind_entries(&batch_dir, &undo_log);
+                    return Err(if rollback_errs.is_empty() {
+                        format!("batch failed at op #{idx} ({err}); all prior changes rolled back safely")
+                    } else {
+                        format!(
+                            "batch failed at op #{idx} ({err}); rollback warnings: {}",
+                            rollback_errs.join("; ")
+                        )
+                    });
+                }
+            }
+        }
+
+        // 수동 롤백(`workspace_rollback`)을 위해 manifest.json을 저장합니다.
+        let manifest = serde_json::json!({
+            "batchId": batch_id,
+            "entries": undo_log
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&manifest) {
+            let _ = write_file_in_dir(&batch_dir, c"manifest.json", text.as_bytes());
+        }
+
+        Ok(serde_json::json!({
+            "dryRun": false,
+            "ok": true,
+            "batchId": batch_id,
+            "applied": results.len(),
+            "conflicts": [],
+            "results": results
+        }))
+    }
+
+    /// 기존 파일 1개를 `batch_dir/<idx>.bak`으로 복사해 롤백 백업을 만듭니다.
+    fn backup_file_into(&self, batch_dir: &File, path: &str, idx: usize) -> Result<String, String> {
+        let rel = relative(path, false)?;
+        let pin = scoped(self.root.as_raw_fd(), &rel, PIN)
+            .map_err(|e| context("cannot pin file for backup", e))?;
+        let mut src = reopen(&self.proc_fds, &pin, libc::O_RDONLY)?;
+        let backup_name = format!("{idx}.bak");
+        let c_name = CString::new(backup_name.as_str()).expect("backup name");
+        let mut dst = open2(batch_dir.as_raw_fd(), &c_name, NEW_FLAGS, 0o600, SCOPED)
+            .map_err(|e| context("cannot create backup file", e))?;
+        io::copy(&mut src, &mut dst).map_err(|e| context("cannot copy backup file", e))?;
+        let _ = dst.sync_data();
+        Ok(backup_name)
+    }
+
+    /// 기록된 `UndoEntry` 목록을 역순으로 되돌립니다(자동·수동 롤백 공용).
+    fn unwind_entries(&self, batch_dir: &File, entries: &[UndoEntry]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for entry in entries.iter().rev() {
+            let res: Result<(), String> = match entry.kind.as_str() {
+                "remove_new" => self.remove_created_file(&entry.path),
+                "unmove" => {
+                    if let Some(ref orig) = entry.from {
+                        self.move_file(&entry.path, orig)
+                    } else {
+                        Ok(())
+                    }
+                }
+                "restore" => {
+                    if let Some(ref bak) = entry.backup_file {
+                        self.restore_backup_file(batch_dir, bak, &entry.path)
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = res {
+                errors.push(format!("{}: {e}", entry.path));
+            }
+        }
+        errors
+    }
+
+    /// 배치 롤백 시 새로 생성됐던 일반 파일만 안전하게 제거합니다.
+    fn remove_created_file(&self, path: &str) -> Result<(), String> {
+        let rel = relative(path, false)?;
+        let (parent_path, leaf) = path.rsplit_once('/').unwrap_or((".", path));
+        let parent_rel = CString::new(parent_path).expect("validated path");
+        let c_leaf = CString::new(leaf).expect("validated path");
+        let parent = scoped(self.root.as_raw_fd(), &parent_rel, PIN_DIR)
+            .map_err(|e| context("cannot open parent for rollback", e))?;
+        let pin = match scoped(self.root.as_raw_fd(), &rel, PIN) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(context("cannot verify rollback file", e)),
+        };
+        regular(&metadata(&pin)?)?;
+        drop(pin);
+        let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), c_leaf.as_ptr(), 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(context("cannot remove file during rollback", err));
+            }
+        }
+        Ok(())
+    }
+
+    /// `batch_dir/<bak>` 백업 파일의 바이트를 원래 위치 `path`로 복원합니다.
+    fn restore_backup_file(&self, batch_dir: &File, bak: &str, path: &str) -> Result<(), String> {
+        let c_bak = CString::new(bak).map_err(|_| "invalid backup filename")?;
+        let pin = scoped(batch_dir.as_raw_fd(), &c_bak, PIN)
+            .map_err(|e| context("cannot locate backup file", e))?;
+        let mut src = reopen(&self.proc_fds, &pin, libc::O_RDONLY)?;
+        let mut bytes = Vec::new();
+        src.read_to_end(&mut bytes)
+            .map_err(|e| context("cannot read backup file", e))?;
+        let exists = self.sha256_of_path(path)?.is_some();
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            let _ = self.mkdir(parent);
+        }
+        self.write_binary(path, &bytes, exists)
+    }
+
+    /// 저장된 `batch_id`의 백업 매니페스트를 읽어 해당 일괄 적용 전체를 직전 상태로 수동 복원합니다.
+    pub fn rollback(&self, batch_id: &str) -> Result<serde_json::Value, String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        if !batch_id.starts_with("batch-")
+            || batch_id.len() > 64
+            || !batch_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("invalid batch_id".into());
+        }
+        let trash_dir = self.open_or_create_trash_dir()?;
+        let c_batch = CString::new(batch_id).expect("validated batch_id");
+        let batch_dir = scoped(trash_dir.as_raw_fd(), &c_batch, PIN_DIR)
+            .map_err(|e| context("batch backup not found", e))?;
+        let m_pin = scoped(batch_dir.as_raw_fd(), c"manifest.json", PIN)
+            .map_err(|e| context("batch manifest.json not found", e))?;
+        let (text, _) = self.read_pinned_bounded(&m_pin, MAX_RANGE_FILE_BYTES)?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("invalid manifest.json: {e}"))?;
+        let entries: Vec<UndoEntry> = serde_json::from_value(
+            parsed
+                .get("entries")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+        )
+        .map_err(|e| format!("invalid manifest entries: {e}"))?;
+        let errors = self.unwind_entries(&batch_dir, &entries);
+        Ok(serde_json::json!({
+            "batchId": batch_id,
+            "ok": errors.is_empty(),
+            "reverted": entries.len(),
+            "errors": errors
+        }))
+    }
+
+    /// 워크스페이스 루트 `.mcp-lock` 파일 기반의 협력적 작업 잠금을 조회·획득·해제합니다(P2).
+    pub fn lock_op(
+        &self,
+        action: &str,
+        owner: &str,
+        ttl_secs: u64,
+    ) -> Result<serde_json::Value, String> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let current: Option<serde_json::Value> = match scoped(self.root.as_raw_fd(), c".mcp-lock", PIN) {
+            Ok(pin) => self
+                .read_pinned_bounded(&pin, 4096)
+                .ok()
+                .and_then(|(s, _)| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .filter(|v| v.get("expiresMs").and_then(|x| x.as_u64()).unwrap_or(0) > now_ms),
+            Err(_) => None,
+        };
+        match action {
+            "status" => Ok(serde_json::json!({
+                "locked": current.is_some(),
+                "lock": current
+            })),
+            "acquire" => {
+                if !self.writable {
+                    return Err("workspace is read-only".into());
+                }
+                if let Some(ref cur) = current {
+                    let cur_owner = cur.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+                    if cur_owner != owner {
+                        return Err(format!("workspace is locked by '{cur_owner}'"));
+                    }
+                }
+                let ttl = ttl_secs.clamp(10, 3600);
+                let lock_obj = serde_json::json!({
+                    "owner": owner,
+                    "acquiredMs": now_ms,
+                    "expiresMs": now_ms + ttl * 1000
+                });
+                let data = serde_json::to_string(&lock_obj).map_err(|e| e.to_string())?;
+                let _ = unsafe { libc::unlinkat(self.root.as_raw_fd(), c".mcp-lock".as_ptr(), 0) };
+                write_file_in_dir(&self.root, c".mcp-lock", data.as_bytes())?;
+                Ok(serde_json::json!({ "locked": true, "lock": lock_obj }))
+            }
+            "release" => {
+                if !self.writable {
+                    return Err("workspace is read-only".into());
+                }
+                if let Some(ref cur) = current {
+                    let cur_owner = cur.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+                    if !owner.is_empty() && cur_owner != owner {
+                        return Err(format!("lock is owned by '{cur_owner}', not '{owner}'"));
+                    }
+                }
+                let _ = unsafe { libc::unlinkat(self.root.as_raw_fd(), c".mcp-lock".as_ptr(), 0) };
+                Ok(serde_json::json!({ "locked": false }))
+            }
+            _ => Err("action must be 'status', 'acquire', or 'release'".into()),
+        }
+    }
+}
+
+/// `workspace_apply_batch`의 단일 작업 명세입니다.
+#[derive(Clone, Debug)]
+pub enum BatchOp {
+    Mkdir {
+        path: String,
+    },
+    Write {
+        path: String,
+        content: String,
+        replace: bool,
+        expected_sha256: Option<String>,
+    },
+    Patch {
+        path: String,
+        old_text: String,
+        new_text: String,
+        expected_sha256: Option<String>,
+    },
+    Move {
+        from: String,
+        to: String,
+        expected_sha256: Option<String>,
+    },
+    Trash {
+        path: String,
+        expected_sha256: Option<String>,
+    },
+}
+
+/// 롤백 매니페스트(`manifest.json`)에 저장되는 단일 역작업 레코드입니다.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UndoEntry {
+    kind: String,
+    path: String,
+    from: Option<String>,
+    backup_file: Option<String>,
+}
+
+/// 고유한 배치 ID(`batch-<secs>-<seq>`)를 생성합니다.
+fn build_batch_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("batch-{secs}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// 지정한 디렉터리 fd에 내부 메타데이터 파일(`manifest.json`, `.mcp-lock`)을 기록합니다.
+fn write_file_in_dir(dir: &File, name: &CStr, bytes: &[u8]) -> Result<(), String> {
+    let mut f = open2(dir.as_raw_fd(), name, NEW_FLAGS, 0o600, SCOPED)
+        .map_err(|e| context("cannot create internal metadata file", e))?;
+    f.write_all(bytes)
+        .map_err(|e| context("cannot write internal metadata file", e))?;
+    let _ = f.sync_data();
+    Ok(())
 }
 
 /// 루트 `.gitignore`의 주요 패턴(주석·부정·디렉터리 전용·루트 고정·`*` 와일드카드)을 평가합니다.
@@ -1861,7 +2543,7 @@ mod tests {
                 }
             }
         }
-        fn ops(&self, write: bool) -> FsOps {
+        fn ops(&self, write: bool) -> FileAccess {
             FileAccess::open(&self.root, write).unwrap()
         }
     }

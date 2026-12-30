@@ -304,5 +304,8 @@
   "tun.starting_lhr": "localhost.run SSHトンネルURLを取得中...",
   "tun.running_lhr": "localhost.run トンネルが接続されました。再起動ごとに新しいURLが発行されます。",
   "tun.dns_unregistered": "Cloudflare 一時DNSがまだ登録されていません(NXDOMAIN)。しばらく待つか localhost.run モードに切り替えてください。",
-  "tun.spawn_ssh_err": "SSHクライアント(ssh)を起動できませんでした: {0}"
+  "tun.spawn_ssh_err": "SSHクライアント(ssh)を起動できませんでした: {0}",
+  "log.mcpBatch": "一括適用",
+  "log.mcpRollback": "ロールバック",
+  "log.mcpLock": "ワークスペースロック"
 }

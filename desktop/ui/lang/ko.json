@@ -304,5 +304,8 @@
   "tun.starting_lhr": "localhost.run SSH 터널 주소를 발급받는 중입니다...",
   "tun.running_lhr": "localhost.run 터널이 연결되었습니다. 재시작 시 주소가 새로 발급됩니다.",
   "tun.dns_unregistered": "Cloudflare 임시 DNS가 아직 등록되지 않았습니다(NXDOMAIN). 잠시 기다리거나 localhost.run 모드로 전환해 보세요.",
-  "tun.spawn_ssh_err": "내장 SSH 클라이언트(ssh)를 실행하지 못했습니다: {0}"
+  "tun.spawn_ssh_err": "내장 SSH 클라이언트(ssh)를 실행하지 못했습니다: {0}",
+  "log.mcpBatch": "일괄 적용",
+  "log.mcpRollback": "롤백 복원",
+  "log.mcpLock": "워크스페이스 잠금"
 }

@@ -304,5 +304,8 @@
   "tun.starting_lhr": "Solicitando URL del túnel SSH de localhost.run...",
   "tun.running_lhr": "Túnel localhost.run conectado. Se genera una nueva URL en cada inicio.",
   "tun.dns_unregistered": "El DNS temporal de Cloudflare aún no está registrado (NXDOMAIN). Espera un momento o cambia al modo localhost.run.",
-  "tun.spawn_ssh_err": "No se pudo iniciar el cliente SSH del sistema (ssh): {0}"
+  "tun.spawn_ssh_err": "No se pudo iniciar el cliente SSH del sistema (ssh): {0}",
+  "log.mcpBatch": "Aplicación en lote",
+  "log.mcpRollback": "Reversión",
+  "log.mcpLock": "Bloqueo de espacio"
 }

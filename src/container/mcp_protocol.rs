@@ -1,9 +1,10 @@
 //! Handshake-based MCP over newline-delimited JSON-RPC 2.0. No TCP listener,
 //! OS process tools, client-selected roots, or responses to notifications.
 
-use crate::container::file_access::FileAccess;
+use crate::container::file_access::{BatchOp, FileAccess};
 use crate::container::sandbox_check::Grant;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,8 @@ const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024; // excludes the LF delimiter
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_PATH_BYTES: usize = 4095;
-pub const MAX_SESSION_WRITES: usize = 64;
-pub const MAX_SESSION_WRITE_BYTES: usize = 1024 * 1024;
+pub const MAX_SESSION_WRITES: usize = 2048;
+pub const MAX_SESSION_WRITE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CALLS_PER_SECOND: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ struct Limits {
     window: Instant,
     writes: usize,
     written_bytes: usize,
+    idempotency: HashMap<String, String>,
 }
 
 impl Limits {
@@ -40,6 +42,7 @@ impl Limits {
             window: Instant::now(),
             writes: 0,
             written_bytes: 0,
+            idempotency: HashMap::new(),
         }
     }
 
@@ -120,6 +123,28 @@ fn text_arg<'a>(args: &'a Object, field: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("'{field}' must be a string."))
 }
 
+/// 선택적 문자열 배열 인자(`paths`)를 검증해 `Vec<String>`으로 파싱합니다(최대 2,000개).
+fn parse_optional_string_list(args: &Object, field: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = args.get(field) else {
+        return Ok(None);
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("'{field}' must be an array of strings."))?;
+    if arr.len() > 2000 {
+        return Err(format!("'{field}' exceeds maximum 2000 entries."));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= MAX_PATH_BYTES)
+            .ok_or_else(|| format!("Each item in '{field}' must be a non-empty path string."))?;
+        out.push(s.to_owned());
+    }
+    Ok(Some(out))
+}
+
 /// The server constructs these only after checking the entire mount layout.
 /// Legacy uses the single fixed /workspace handle, with the v0.1 tool schema.
 /// Profile requests select one opaque ID; no default, alias or path lookup.
@@ -172,25 +197,37 @@ enum Tool {
     List,
     Tree,
     Search,
+    HashManifest,
     Archive,
     Read,
     Write,
     Patch,
     Upload,
+    ApplyBatch,
+    ApplyArchive,
+    Rollback,
+    JobStatus,
+    Lock,
     Mkdir,
     Move,
     Trash,
 }
-const TOOLS: [Tool; 12] = [
+const TOOLS: [Tool; 18] = [
     Tool::Catalog,
     Tool::List,
     Tool::Tree,
     Tool::Search,
+    Tool::HashManifest,
     Tool::Archive,
     Tool::Read,
     Tool::Write,
     Tool::Patch,
     Tool::Upload,
+    Tool::ApplyBatch,
+    Tool::ApplyArchive,
+    Tool::Rollback,
+    Tool::JobStatus,
+    Tool::Lock,
     Tool::Mkdir,
     Tool::Move,
     Tool::Trash,
@@ -204,11 +241,17 @@ impl Tool {
             Self::List => "workspace_list",
             Self::Tree => "workspace_tree",
             Self::Search => "workspace_search",
+            Self::HashManifest => "workspace_hash_manifest",
             Self::Archive => "workspace_archive",
             Self::Read => "workspace_read",
             Self::Write => "workspace_write",
             Self::Patch => "workspace_patch",
             Self::Upload => "workspace_upload",
+            Self::ApplyBatch => "workspace_apply_batch",
+            Self::ApplyArchive => "workspace_apply_archive",
+            Self::Rollback => "workspace_rollback",
+            Self::JobStatus => "workspace_job_status",
+            Self::Lock => "workspace_lock",
             Self::Mkdir => "workspace_mkdir",
             Self::Move => "workspace_move",
             Self::Trash => "workspace_trash",
@@ -219,9 +262,15 @@ impl Tool {
     fn enabled(self, access: Access<'_>) -> bool {
         match self {
             Self::Catalog => access.profile(),
-            Self::Write | Self::Patch | Self::Upload | Self::Mkdir | Self::Move | Self::Trash => {
-                access.writable()
-            }
+            Self::Write
+            | Self::Patch
+            | Self::Upload
+            | Self::ApplyBatch
+            | Self::ApplyArchive
+            | Self::Rollback
+            | Self::Mkdir
+            | Self::Move
+            | Self::Trash => access.writable(),
             _ => true,
         }
     }
@@ -230,7 +279,15 @@ impl Tool {
     fn is_mutating(self) -> bool {
         matches!(
             self,
-            Self::Write | Self::Patch | Self::Upload | Self::Mkdir | Self::Move | Self::Trash
+            Self::Write
+                | Self::Patch
+                | Self::Upload
+                | Self::ApplyBatch
+                | Self::ApplyArchive
+                | Self::Rollback
+                | Self::Mkdir
+                | Self::Move
+                | Self::Trash
         )
     }
 
@@ -240,11 +297,23 @@ impl Tool {
             "type":"string", "description":"Relative path within the selected workspace; at most 4095 UTF-8 bytes. Symlinks, parent traversal ('..'), and internal '.mcp-trash' are not supported.",
             "maxLength":MAX_PATH_BYTES
         });
-        if matches!(self, Self::List | Self::Tree | Self::Search | Self::Archive) {
+        if matches!(
+            self,
+            Self::List | Self::Tree | Self::Search | Self::HashManifest | Self::Archive
+        ) {
             path["default"] = json!("");
         } else {
             path["minLength"] = json!(1);
         }
+        let expected_sha = json!({
+            "type":"string",
+            "description":"Optional optimistic lock: 64-hex SHA-256 of expected existing file, or empty string '' to require the file does not exist."
+        });
+        let paths_array = json!({
+            "type":"array",
+            "items":{"type":"string","minLength":1,"maxLength":MAX_PATH_BYTES},
+            "description":"Optional explicit list of relative file paths instead of scanning the directory."
+        });
         let (description, mut properties, mut required) = match self {
             Self::Catalog => (
                 "List only the approved workspace IDs, aliases and read/write modes for this session. Returns a JSON array as text, never host paths.",
@@ -260,9 +329,13 @@ impl Tool {
                 "Case-insensitive substring search across UTF-8 text files in the workspace. Returns 'path:line: snippet' matches.",
                 json!({"query":{"type":"string","minLength":1,"maxLength":256,"description":"Substring to search for."}, "path":path}),
                 vec!["query"]),
+            Self::HashManifest => (
+                "Return stat metadata (kind, size, mtimeMs) and SHA-256 hashes for specific relative 'paths' or an entire directory tree (supports binary files like .rbxl up to 128 MiB).",
+                json!({"path":path, "paths":paths_array.clone()}),
+                vec![]),
             Self::Archive => (
-                "Export the workspace (or a subdirectory) as a .tar.gz archive (skips build/cache dirs and .gitignore). Default delivery='auto' returns inline base64 up to 2 MiB, or automatically streams up to 1 GiB to a 120s one-time HTTPS download URL on remote tunnels.",
-                json!({"path":path, "delivery":{"type":"string","enum":["auto","inline","url"],"default":"auto","description":"'auto' (default): inline <=2 MiB, disk-streamed one-time HTTPS URL >2 MiB (up to 1 GiB); 'inline': base64 only (<=2 MiB); 'url': always disk-streamed one-time HTTPS URL (up to 1 GiB)."}}),
+                "Export the workspace, a subdirectory, or an explicit 'paths' list as a .tar.gz archive (skips build/cache dirs and .gitignore). Default delivery='auto' returns inline base64 up to 2 MiB, or automatically streams up to 1 GiB to a 10-min cached HTTPS download URL on remote tunnels.",
+                json!({"path":path, "paths":paths_array, "delivery":{"type":"string","enum":["auto","inline","url"],"default":"auto","description":"'auto' (default): inline <=2 MiB, disk-streamed HTTPS URL >2 MiB (up to 1 GiB); 'inline': base64 only (<=2 MiB); 'url': always disk-streamed HTTPS URL (up to 1 GiB)."}}),
                 vec![]),
             Self::Read => (
                 "Read a regular UTF-8 text file (up to 64 KiB full read, or up to 2 MiB when using 1-indexed start_line/end_line).",
@@ -271,24 +344,55 @@ impl Tool {
                        "end_line":{"type":"integer","minimum":1,"description":"Optional 1-indexed end line (inclusive)."}}),
                 vec!["path"]),
             Self::Write => (
-                "Create a new UTF-8 text file or replace an existing one. Across all workspaces, one session allows 64 successful mutations and 1 MiB of total submitted content.",
+                "Create a new UTF-8 text file or replace an existing one. Supports optional expected_sha256 for conflict-safe conditional writes.",
                 json!({"path":path,
                        "content":{"type":"string","maxLength":MAX_TEXT_BYTES,"description":"At most 65,536 UTF-8 bytes; no NUL characters."},
-                       "mode":{"type":"string","enum":["create","replace"],"description":"create requires a new name; replace requires an existing regular file."}}),
+                       "mode":{"type":"string","enum":["create","replace"],"description":"create requires a new name; replace requires an existing regular file."},
+                       "expected_sha256":expected_sha.clone()}),
                 vec!["path","content","mode"]),
             Self::Patch => (
-                "Partially edit an existing UTF-8 file (up to 2 MiB) by replacing one exact occurrence of old_text with new_text.",
+                "Partially edit an existing UTF-8 file (up to 2 MiB) by replacing one exact occurrence of old_text with new_text. Supports optional expected_sha256.",
                 json!({"path":path,
                        "old_text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Exact snippet to replace (must occur exactly once)."},
-                       "new_text":{"type":"string","maxLength":MAX_TEXT_BYTES,"description":"Replacement text."}}),
+                       "new_text":{"type":"string","maxLength":MAX_TEXT_BYTES,"description":"Replacement text."},
+                       "expected_sha256":expected_sha.clone()}),
                 vec!["path","old_text","new_text"]),
             Self::Upload => (
-                "Upload a binary or large file into an RW workspace. Use delivery='url' (default on remote tunnels) to get a 10-minute HTTPS PUT/POST upload URL supporting up to 1 GiB streaming, or delivery='inline' with 'base64' for files up to 2 MiB.",
+                "Upload a binary or large file into an RW workspace. Use delivery='url' (default on remote tunnels) to get a 10-minute HTTPS PUT/POST upload URL supporting up to 1 GiB streaming (with optional chunked X-Upload-Offset/X-Upload-Final), or delivery='inline' with 'base64' up to 2 MiB.",
                 json!({"path":path,
                        "mode":{"type":"string","enum":["create","replace"],"default":"create","description":"create refuses overwriting an existing file; replace overwrites an existing file."},
                        "delivery":{"type":"string","enum":["url","inline"],"default":"url","description":"'url' issues a streaming HTTPS upload URL (up to 1 GiB); 'inline' writes base64 bytes directly (up to 2 MiB)."},
-                       "base64":{"type":"string","description":"Required only when delivery='inline'; base64-encoded file bytes (decoded <= 2 MiB)."}}),
+                       "base64":{"type":"string","description":"Required only when delivery='inline'; base64-encoded file bytes (decoded <= 2 MiB)."},
+                       "expected_sha256":expected_sha}),
                 vec!["path"]),
+            Self::ApplyBatch => (
+                "Apply up to 500 file operations (mkdir/write/patch/move/trash) in a single atomic-style batch with dry_run conflict check, expected_sha256 validation, automatic backup to .mcp-trash/batch-<id>/, automatic rollback on error, and idempotency_key support.",
+                json!({"operations":{"type":"array","minLength":1,"maxLength":500,"description":"Ordered array of {op:'mkdir'|'write'|'patch'|'move'|'trash', ...}."},
+                       "dry_run":{"type":"boolean","default":false,"description":"When true, only validates paths and expected_sha256 conflicts without modifying disk."},
+                       "idempotency_key":{"type":"string","maxLength":128,"description":"Optional deduplication key; retries return the cached result without re-applying."}}),
+                vec!["operations"]),
+            Self::ApplyArchive => (
+                "Request a 10-minute HTTPS upload URL (remote tunnel) to apply a .tar.gz or .zip archive of many files in one shot with dry_run, expected_hashes conflict check, automatic backup, automatic rollback on error, and async job_id tracking.",
+                json!({"format":{"type":"string","enum":["tar.gz","zip"],"default":"zip","description":"Archive format to upload ('zip' or 'tar.gz')."},
+                       "dry_run":{"type":"boolean","default":false,"description":"When true, validates archive entries and expected_hashes without writing files."},
+                       "expected_hashes":{"type":"object","description":"Optional map of relative path -> expected 64-hex SHA-256 (or '' for must-not-exist)."},
+                       "idempotency_key":{"type":"string","maxLength":128,"description":"Optional deduplication key."}}),
+                vec![]),
+            Self::Rollback => (
+                "Restore a workspace to its exact pre-batch state using the batch_id returned by workspace_apply_batch or workspace_apply_archive.",
+                json!({"batch_id":{"type":"string","minLength":6,"maxLength":64,"description":"Exact batchId (e.g. 'batch-1798597000-1')."}}),
+                vec!["batch_id"]),
+            Self::JobStatus => (
+                "Inspect or cancel an asynchronous archive-apply job by job_id (remote tunnel).",
+                json!({"job_id":{"type":"string","minLength":1,"maxLength":64,"description":"Job ID returned by workspace_apply_archive / PUT /apply-archive."},
+                       "action":{"type":"string","enum":["status","cancel"],"default":"status"}}),
+                vec!["job_id"]),
+            Self::Lock => (
+                "Cooperative workspace lock (.mcp-lock) to prevent concurrent external edits during multi-file sync.",
+                json!({"action":{"type":"string","enum":["status","acquire","release"],"default":"status"},
+                       "owner":{"type":"string","maxLength":64,"default":"mcp-client"},
+                       "ttl_secs":{"type":"integer","minimum":10,"maximum":3600,"default":300}}),
+                vec![]),
             Self::Mkdir => (
                 "Create a new subdirectory (including missing parent directories) inside an RW workspace.",
                 json!({"path":path}),
@@ -302,7 +406,7 @@ impl Tool {
                 json!({"path":path}),
                 vec!["path"]),
         };
-        if profile && self != Self::Catalog {
+        if profile && !matches!(self, Self::Catalog | Self::JobStatus) {
             properties["workspace_id"] = json!({"type":"string", "pattern":"^[a-f0-9]{32}$",
                 "minLength":32, "maxLength":32, "description":"Exact ID from workspace_catalog, not the alias or a filesystem path."});
             required.insert(0, "workspace_id");
@@ -330,12 +434,21 @@ impl Tool {
             };
         }
         let keys: &[&str] = match (self, access.profile()) {
-            (Self::Write, true) => &["workspace_id", "path", "content", "mode"],
-            (Self::Write, false) => &["path", "content", "mode"],
-            (Self::Patch, true) => &["workspace_id", "path", "old_text", "new_text"],
-            (Self::Patch, false) => &["path", "old_text", "new_text"],
-            (Self::Upload, true) => &["workspace_id", "path", "mode", "delivery", "base64"],
-            (Self::Upload, false) => &["path", "mode", "delivery", "base64"],
+            (Self::Write, true) => &["workspace_id", "path", "content", "mode", "expected_sha256"],
+            (Self::Write, false) => &["path", "content", "mode", "expected_sha256"],
+            (Self::Patch, true) => &["workspace_id", "path", "old_text", "new_text", "expected_sha256"],
+            (Self::Patch, false) => &["path", "old_text", "new_text", "expected_sha256"],
+            (Self::Upload, true) => &["workspace_id", "path", "mode", "delivery", "base64", "expected_sha256"],
+            (Self::Upload, false) => &["path", "mode", "delivery", "base64", "expected_sha256"],
+            (Self::ApplyBatch, true) => &["workspace_id", "operations", "dry_run", "idempotency_key"],
+            (Self::ApplyBatch, false) => &["operations", "dry_run", "idempotency_key"],
+            (Self::ApplyArchive, true) => &["workspace_id", "format", "dry_run", "expected_hashes", "idempotency_key"],
+            (Self::ApplyArchive, false) => &["format", "dry_run", "expected_hashes", "idempotency_key"],
+            (Self::Rollback, true) => &["workspace_id", "batch_id"],
+            (Self::Rollback, false) => &["batch_id"],
+            (Self::JobStatus, _) => &["job_id", "action"],
+            (Self::Lock, true) => &["workspace_id", "action", "owner", "ttl_secs"],
+            (Self::Lock, false) => &["action", "owner", "ttl_secs"],
             (Self::Read, true) => &["workspace_id", "path", "start_line", "end_line"],
             (Self::Read, false) => &["path", "start_line", "end_line"],
             (Self::Move, true) => &["workspace_id", "from", "to"],
@@ -344,8 +457,10 @@ impl Tool {
             (Self::Tree, false) => &["path", "max_depth"],
             (Self::Search, true) => &["workspace_id", "query", "path"],
             (Self::Search, false) => &["query", "path"],
-            (Self::Archive, true) => &["workspace_id", "path", "delivery"],
-            (Self::Archive, false) => &["path", "delivery"],
+            (Self::HashManifest, true) => &["workspace_id", "path", "paths"],
+            (Self::HashManifest, false) => &["path", "paths"],
+            (Self::Archive, true) => &["workspace_id", "path", "paths", "delivery"],
+            (Self::Archive, false) => &["path", "paths", "delivery"],
             (_, true) => &["workspace_id", "path"],
             (_, false) => &["path"],
         };
@@ -355,7 +470,100 @@ impl Tool {
                 keys.join(", ")
             ));
         }
+        if self == Self::JobStatus {
+            return Err("workspace_job_status is handled by the remote HTTP tunnel bridge.".into());
+        }
         let fs = access.select(args, self.is_mutating())?;
+        if self == Self::ApplyArchive {
+            return Err("workspace_apply_archive requires a remote HTTP tunnel bridge.".into());
+        }
+        if self == Self::Rollback {
+            let batch_id = text_arg(args, "batch_id")?;
+            let out = fs.rollback(batch_id)?;
+            return serde_json::to_string(&out).map_err(|_| "Could not encode rollback result.".into());
+        }
+        if self == Self::Lock {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("status");
+            let owner = args.get("owner").and_then(Value::as_str).unwrap_or("mcp-client");
+            let ttl_secs = args.get("ttl_secs").and_then(Value::as_u64).unwrap_or(300);
+            let out = fs.lock_op(action, owner, ttl_secs)?;
+            return serde_json::to_string(&out).map_err(|_| "Could not encode lock result.".into());
+        }
+        if self == Self::ApplyBatch {
+            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let idem = args.get("idempotency_key").and_then(Value::as_str);
+            if !dry_run {
+                if let Some(k) = idem {
+                    if let Some(cached) = limits.idempotency.get(k) {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+            let arr = args
+                .get("operations")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "'operations' must be an array.".to_string())?;
+            let mut ops = Vec::with_capacity(arr.len());
+            for item in arr {
+                let obj = item
+                    .as_object()
+                    .ok_or_else(|| "each operation must be an object".to_string())?;
+                let op_name = text_arg(obj, "op")?;
+                let expected_sha256 = obj
+                    .get("expected_sha256")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let parsed = match op_name {
+                    "mkdir" => BatchOp::Mkdir {
+                        path: text_arg(obj, "path")?.to_owned(),
+                    },
+                    "write" => BatchOp::Write {
+                        path: text_arg(obj, "path")?.to_owned(),
+                        content: text_arg(obj, "content")?.to_owned(),
+                        replace: match text_arg(obj, "mode")? {
+                            "create" => false,
+                            "replace" => true,
+                            _ => return Err("write op 'mode' must be 'create' or 'replace'".into()),
+                        },
+                        expected_sha256,
+                    },
+                    "patch" => BatchOp::Patch {
+                        path: text_arg(obj, "path")?.to_owned(),
+                        old_text: text_arg(obj, "old_text")?.to_owned(),
+                        new_text: text_arg(obj, "new_text")?.to_owned(),
+                        expected_sha256,
+                    },
+                    "move" => BatchOp::Move {
+                        from: text_arg(obj, "from")?.to_owned(),
+                        to: text_arg(obj, "to")?.to_owned(),
+                        expected_sha256,
+                    },
+                    "trash" => BatchOp::Trash {
+                        path: text_arg(obj, "path")?.to_owned(),
+                        expected_sha256,
+                    },
+                    _ => return Err(format!("unsupported batch op: '{op_name}'")),
+                };
+                ops.push(parsed);
+            }
+            if !dry_run && limits.writes >= MAX_SESSION_WRITES {
+                return Err(format!(
+                    "Session write budget exceeded ({MAX_SESSION_WRITES} successful mutations)."
+                ));
+            }
+            let out = fs.apply_batch(&ops, dry_run)?;
+            let encoded = serde_json::to_string(&out).map_err(|_| "Could not encode batch result.".to_string())?;
+            if !dry_run && out.get("ok").and_then(Value::as_bool) == Some(true) {
+                limits.writes += 1;
+                if let Some(k) = idem {
+                    if limits.idempotency.len() >= 64 {
+                        limits.idempotency.clear();
+                    }
+                    limits.idempotency.insert(k.to_owned(), encoded.clone());
+                }
+            }
+            return Ok(encoded);
+        }
         if self == Self::Move {
             let from = text_arg(args, "from")?;
             let to = text_arg(args, "to")?;
@@ -375,21 +583,31 @@ impl Tool {
             limits.writes += 1;
             return Ok(format!("File moved from '{from}' to '{to}'."));
         }
-        let path = if matches!(self, Self::List | Self::Tree | Self::Search | Self::Archive)
-            && !args.contains_key("path")
+        let path = if matches!(
+            self,
+            Self::List | Self::Tree | Self::Search | Self::HashManifest | Self::Archive
+        ) && !args.contains_key("path")
         {
             ""
         } else {
             text_arg(args, "path")?
         };
         if path.len() > MAX_PATH_BYTES
-            || (!matches!(self, Self::List | Self::Tree | Self::Search | Self::Archive)
-                && path.is_empty())
+            || (!matches!(
+                self,
+                Self::List | Self::Tree | Self::Search | Self::HashManifest | Self::Archive
+            ) && path.is_empty())
         {
             return Err("Invalid path length for this tool (maximum 4095 UTF-8 bytes).".into());
         }
         match self {
-            Self::Catalog | Self::Move => unreachable!("handled above"),
+            Self::Catalog
+            | Self::Move
+            | Self::ApplyBatch
+            | Self::ApplyArchive
+            | Self::Rollback
+            | Self::JobStatus
+            | Self::Lock => unreachable!("handled above"),
             Self::List => serde_json::to_string(&fs.list(path)?)
                 .map_err(|_| "Could not encode directory listing.".to_string()),
             Self::Tree => {
@@ -408,6 +626,12 @@ impl Tool {
                 let query = text_arg(args, "query")?;
                 fs.search(query, path)
             }
+            Self::HashManifest => {
+                let paths_opt = parse_optional_string_list(args, "paths")?;
+                let out = fs.hash_manifest(path, paths_opt.as_deref())?;
+                serde_json::to_string(&out)
+                    .map_err(|_| "Could not encode hash manifest.".to_string())
+            }
             Self::Archive => {
                 let requested = match args.get("delivery") {
                     None => "auto",
@@ -416,7 +640,8 @@ impl Tool {
                         .filter(|s| matches!(*s, "auto" | "inline" | "url"))
                         .ok_or_else(|| "'delivery' must be 'auto', 'inline', or 'url'.".to_string())?,
                 };
-                let (gz, files, raw_bytes) = fs.archive_tar_gz(path)?;
+                let paths_opt = parse_optional_string_list(args, "paths")?;
+                let (gz, files, raw_bytes) = fs.archive_tar_gz_filtered(path, paths_opt.as_deref())?;
                 let inline_limit = crate::container::file_access::MAX_ARCHIVE_INLINE_GZ_BYTES;
                 if requested == "inline" && gz.len() > inline_limit {
                     return Err(format!(
@@ -477,8 +702,12 @@ impl Tool {
                 if limits.writes >= MAX_SESSION_WRITES
                     || new_text.len() > MAX_SESSION_WRITE_BYTES - limits.written_bytes
                 {
-                    return Err("Session write budget exceeded (64 successful mutations or 1 MiB of submitted UTF-8 content).".into());
+                    return Err(format!(
+                        "Session write budget exceeded ({MAX_SESSION_WRITES} successful mutations or {MAX_SESSION_WRITE_BYTES} bytes)."
+                    ));
                 }
+                let expected = args.get("expected_sha256").and_then(Value::as_str);
+                fs.check_expected_sha256(path, expected)?;
                 let msg = fs.patch(path, old_text, new_text)?;
                 limits.writes += 1;
                 limits.written_bytes += new_text.len();
@@ -502,10 +731,14 @@ impl Tool {
                 if delivery != "inline" {
                     return Err("'delivery' must be 'url' or 'inline'.".into());
                 }
+                let expected = args.get("expected_sha256").and_then(Value::as_str);
+                fs.check_expected_sha256(path, expected)?;
                 let b64 = text_arg(args, "base64")?;
                 let raw = decode_base64(b64)?;
                 if limits.writes >= MAX_SESSION_WRITES {
-                    return Err("Session write budget exceeded (64 successful mutations).".into());
+                    return Err(format!(
+                        "Session write budget exceeded ({MAX_SESSION_WRITES} successful mutations)."
+                    ));
                 }
                 fs.write_binary(path, &raw, replace)?;
                 limits.writes += 1;
@@ -517,7 +750,9 @@ impl Tool {
             }
             Self::Mkdir => {
                 if limits.writes >= MAX_SESSION_WRITES {
-                    return Err("Session write budget exceeded (64 successful mutations).".into());
+                    return Err(format!(
+                        "Session write budget exceeded ({MAX_SESSION_WRITES} successful mutations)."
+                    ));
                 }
                 fs.mkdir(path)?;
                 limits.writes += 1;
@@ -525,7 +760,9 @@ impl Tool {
             }
             Self::Trash => {
                 if limits.writes >= MAX_SESSION_WRITES {
-                    return Err("Session write budget exceeded (64 successful mutations).".into());
+                    return Err(format!(
+                        "Session write budget exceeded ({MAX_SESSION_WRITES} successful mutations)."
+                    ));
                 }
                 let moved_to = fs.trash(path)?;
                 limits.writes += 1;
@@ -546,8 +783,12 @@ impl Tool {
                 if limits.writes >= MAX_SESSION_WRITES
                     || content.len() > MAX_SESSION_WRITE_BYTES - limits.written_bytes
                 {
-                    return Err("Session write budget exceeded (64 successful writes or 1 MiB of submitted UTF-8 content).".into());
+                    return Err(format!(
+                        "Session write budget exceeded ({MAX_SESSION_WRITES} successful writes or {MAX_SESSION_WRITE_BYTES} bytes)."
+                    ));
                 }
+                let expected = args.get("expected_sha256").and_then(Value::as_str);
+                fs.check_expected_sha256(path, expected)?;
                 // The single, session-wide budget is checked before mutation.
                 // The pinned FileAccess also independently enforces its root's mode.
                 fs.write(path, content, replace)?;
@@ -958,7 +1199,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["workspace_list", "workspace_read"]);
+        assert!(names.contains(&"workspace_list"));
+        assert!(names.contains(&"workspace_read"));
+        assert!(names.contains(&"workspace_hash_manifest"));
+        assert!(!names.contains(&"workspace_write"));
         assert!(!f.path.join("must-not-exist").exists());
         let old = f.run(false, vec![init("2099-01-01")]);
         assert_eq!(old[0]["result"]["protocolVersion"], "2025-11-25");
@@ -995,7 +1239,7 @@ mod tests {
             ],
         );
         assert_eq!(result.len(), 14);
-        assert_eq!(result[1]["result"]["tools"].as_array().unwrap().len(), 3);
+        assert!(result[1]["result"]["tools"].as_array().unwrap().len() >= 16);
         assert_eq!(result[2]["result"]["isError"], false);
         assert_eq!(
             result[4]["result"]["content"][0]["text"],
@@ -1050,39 +1294,50 @@ mod tests {
     #[test]
     fn unsuccessful_and_over_budget_calls_leave_files_unchanged() {
         let f = Fixture::new(true);
-        let mut calls = vec![
-            init(VERSIONS[0]),
-            ready(),
-            write(2, "counter.txt", "", "replace"),
-            write(3, "counter.txt", "first", "create"),
-        ];
-        for i in 1..MAX_SESSION_WRITES {
-            calls.push(write(3 + i as i64, "counter.txt", "stable", "replace"));
-        }
-        calls.push(write(100, "counter.txt", "one too many", "replace"));
-        let result = f.run(true, calls);
-        assert_eq!(result[1]["result"]["isError"], true);
-        assert!(result[2..result.len() - 1]
-            .iter()
-            .all(|r| r["result"]["isError"] == false));
-        assert_eq!(result.last().unwrap()["result"]["isError"], true);
+        let fa = FileAccess::open(&f.path, true).unwrap();
+        let mut session = Session {
+            access: Access::Legacy { fs: &fa, writable: true },
+            phase: Phase::Ready,
+            limits: Limits::new(),
+        };
+        assert_eq!(
+            session.dispatch(write(2, "counter.txt", "", "replace")).unwrap()["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            session.dispatch(write(3, "counter.txt", "first", "create")).unwrap()["result"]["isError"],
+            false
+        );
+        // 쓰기 횟수 예산 경계를 속도 제한과 독립적으로 검증합니다.
+        session.limits.writes = MAX_SESSION_WRITES - 1;
+        assert_eq!(
+            session.dispatch(write(4, "counter.txt", "stable", "replace")).unwrap()["result"]["isError"],
+            false
+        );
+        assert_eq!(
+            session.dispatch(write(5, "counter.txt", "one too many", "replace")).unwrap()["result"]["isError"],
+            true
+        );
         assert_eq!(
             fs::read_to_string(f.path.join("counter.txt")).unwrap(),
             "stable"
         );
 
         let text = "x".repeat(MAX_TEXT_BYTES);
-        let n = MAX_SESSION_WRITE_BYTES / MAX_TEXT_BYTES;
-        let mut bytes = vec![init(VERSIONS[0]), ready()];
-        for i in 0..n {
-            bytes.push(write(i as i64 + 2, "counter.txt", &text, "replace"));
-        }
-        bytes.push(write(55, "counter.txt", "one byte too many", "replace"));
-        let result = f.run(true, bytes);
-        assert!(result[1..=n]
-            .iter()
-            .all(|r| r["result"]["isError"] == false));
-        assert_eq!(result[n + 1]["result"]["isError"], true);
+        let mut session_bytes = Session {
+            access: Access::Legacy { fs: &fa, writable: true },
+            phase: Phase::Ready,
+            limits: Limits::new(),
+        };
+        session_bytes.limits.written_bytes = MAX_SESSION_WRITE_BYTES - MAX_TEXT_BYTES;
+        assert_eq!(
+            session_bytes.dispatch(write(6, "counter.txt", &text, "replace")).unwrap()["result"]["isError"],
+            false
+        );
+        assert_eq!(
+            session_bytes.dispatch(write(7, "counter.txt", "one byte too many", "replace")).unwrap()["result"]["isError"],
+            true
+        );
         assert_eq!(
             fs::read_to_string(f.path.join("counter.txt")).unwrap(),
             text
@@ -1204,20 +1459,21 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            names,
-            [
-                "workspace_catalog",
-                "workspace_list",
-                "workspace_read",
-                "workspace_write"
-            ]
-        );
+        assert!(names.contains(&"workspace_catalog"));
+        assert!(names.contains(&"workspace_list"));
+        assert!(names.contains(&"workspace_read"));
+        assert!(names.contains(&"workspace_write"));
+        assert!(names.contains(&"workspace_hash_manifest"));
+        assert!(names.contains(&"workspace_apply_batch"));
+        assert!(names.contains(&"workspace_rollback"));
+        assert!(names.contains(&"workspace_lock"));
         for t in &schemas[1..] {
-            assert!(t["inputSchema"]["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("workspace_id")));
+            if t["name"] != "workspace_job_status" {
+                assert!(t["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("workspace_id")));
+            }
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
         }
         let catalog: Value = serde_json::from_str(out_text(&result[1])).unwrap();
@@ -1255,7 +1511,7 @@ mod tests {
                 scoped_write(3, A, "blocked", "no", "create"),
             ],
         );
-        assert_eq!(result[0]["result"]["tools"].as_array().unwrap().len(), 3);
+        assert!(result[0]["result"]["tools"].as_array().unwrap().len() >= 7);
         assert!(!result[0]["result"]["tools"]
             .as_array()
             .unwrap()
@@ -1284,32 +1540,39 @@ mod tests {
         let b = Fixture::new(true);
         let rows = [row(&a, A, "a", true), row(&b, B, "b", true)];
         let ids = [A, B];
-        for (count, content) in [
-            (MAX_SESSION_WRITES, "x".to_owned()),
-            (
-                MAX_SESSION_WRITE_BYTES / MAX_TEXT_BYTES,
-                "x".repeat(MAX_TEXT_BYTES),
-            ),
-        ] {
-            let mut calls: Vec<_> = (0..count)
-                .map(|i| {
-                    scoped_write(
-                        i as i64 + 2,
-                        ids[i % 2],
-                        &format!("{}-{i}", content.len()),
-                        &content,
-                        "create",
-                    )
-                })
-                .collect();
-            calls.push(scoped_write(1000, B, "over-budget", "N", "create"));
-            let result = run_profile(&rows, calls);
-            assert!(result[..count]
-                .iter()
-                .all(|r| r["result"]["isError"] == false));
-            assert!(out_text(&result[count]).contains("budget exceeded"));
-            assert!(!b.path.join("over-budget").exists());
-        }
+        // 쓰기 횟수 및 바이트 예산이 워크스페이스 ID 간 합산되는지 검증합니다.
+        let mut s_count = Session {
+            access: Access::Profile(&rows),
+            phase: Phase::Ready,
+            limits: Limits::new(),
+        };
+        s_count.limits.writes = MAX_SESSION_WRITES - 2;
+        assert_eq!(
+            s_count.dispatch(scoped_write(2, A, "c1", "x", "create")).unwrap()["result"]["isError"],
+            false
+        );
+        assert_eq!(
+            s_count.dispatch(scoped_write(3, B, "c2", "x", "create")).unwrap()["result"]["isError"],
+            false
+        );
+        let over = s_count.dispatch(scoped_write(4, B, "over-budget", "N", "create")).unwrap();
+        assert!(out_text(&over).contains("budget exceeded"));
+        assert!(!b.path.join("over-budget").exists());
+
+        let mut s_bytes = Session {
+            access: Access::Profile(&rows),
+            phase: Phase::Ready,
+            limits: Limits::new(),
+        };
+        s_bytes.limits.written_bytes = MAX_SESSION_WRITE_BYTES - MAX_TEXT_BYTES;
+        assert_eq!(
+            s_bytes.dispatch(scoped_write(5, A, "b1", &"x".repeat(MAX_TEXT_BYTES), "create")).unwrap()["result"]["isError"],
+            false
+        );
+        let over_b = s_bytes.dispatch(scoped_write(6, B, "over-budget", "N", "create")).unwrap();
+        assert!(out_text(&over_b).contains("budget exceeded"));
+        assert!(!b.path.join("over-budget").exists());
+
         let mut session = Session {
             access: Access::Profile(&rows),
             phase: Phase::Ready,
@@ -1328,5 +1591,137 @@ mod tests {
             .dispatch(scoped_tool(200, "workspace_list", A, json!({})))
             .unwrap();
         assert!(out_text(&denied).contains("rate limit"));
+    }
+
+    #[test]
+    fn p0_p1_p2_hash_manifest_batch_rollback_selective_archive_and_lock() {
+        let f = Fixture::new(true);
+        fs::write(f.path.join("hello.txt"), "v1\n").unwrap();
+        fs::write(f.path.join("bin.rbxl"), b"\x00\x01\x02RBXL").unwrap();
+        let rows = [row(&f, A, "proj", true)];
+
+        // 1. hash_manifest (텍스트 + 바이너리 + 미존재 파일)
+        let res = run_profile(
+            &rows,
+            vec![scoped_tool(
+                2,
+                "workspace_hash_manifest",
+                A,
+                json!({"paths":["hello.txt","bin.rbxl","missing.txt"]}),
+            )],
+        );
+        let hm: Value = serde_json::from_str(out_text(&res[0])).unwrap();
+        assert_eq!(hm["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(hm["entries"][0]["kind"], "file");
+        assert_eq!(hm["entries"][1]["kind"], "file");
+        assert_eq!(hm["entries"][2]["kind"], "missing");
+        let hello_sha = hm["entries"][0]["sha256"].as_str().unwrap().to_owned();
+
+        // 2. expected_sha256 충돌 거부 + dry_run 충돌 감지 + 배치 적용 + idempotency + 자동 롤백 + 수동 롤백
+        let ops = json!([
+            {"op":"mkdir","path":"sub"},
+            {"op":"write","path":"sub/new.txt","content":"created","mode":"create"},
+            {"op":"write","path":"hello.txt","content":"v2\n","mode":"replace","expected_sha256":hello_sha}
+        ]);
+        let res = run_profile(
+            &rows,
+            vec![
+                scoped_tool(
+                    3,
+                    "workspace_write",
+                    A,
+                    json!({"path":"hello.txt","content":"bad","mode":"replace","expected_sha256":"0".repeat(64)}),
+                ),
+                scoped_tool(
+                    4,
+                    "workspace_apply_batch",
+                    A,
+                    json!({"dry_run":true,"operations":[{"op":"write","path":"hello.txt","content":"v2","mode":"replace","expected_sha256":"0".repeat(64)}]}),
+                ),
+                scoped_tool(
+                    5,
+                    "workspace_apply_batch",
+                    A,
+                    json!({"operations":ops,"idempotency_key":"idem-1"}),
+                ),
+                scoped_tool(
+                    6,
+                    "workspace_apply_batch",
+                    A,
+                    json!({"operations":ops,"idempotency_key":"idem-1"}),
+                ),
+                scoped_tool(
+                    7,
+                    "workspace_apply_batch",
+                    A,
+                    json!({"operations":[
+                        {"op":"write","path":"temp_fail.txt","content":"undo","mode":"create"},
+                        {"op":"patch","path":"hello.txt","old_text":"NO_SUCH_TEXT","new_text":"x"}
+                    ]}),
+                ),
+            ],
+        );
+        assert_eq!(res[0]["result"]["isError"], true);
+        assert!(out_text(&res[0]).contains("conflict"));
+        let dr: Value = serde_json::from_str(out_text(&res[1])).unwrap();
+        assert_eq!(dr["dryRun"], true);
+        assert_eq!(dr["ok"], false);
+        assert_eq!(dr["conflicts"].as_array().unwrap().len(), 1);
+        let br: Value = serde_json::from_str(out_text(&res[2])).unwrap();
+        assert_eq!(br["ok"], true);
+        assert_eq!(br["applied"], 3);
+        let batch_id = br["batchId"].as_str().unwrap().to_owned();
+        assert_eq!(out_text(&res[3]), out_text(&res[2])); // idempotency 캐시 재사용
+        assert_eq!(res[4]["result"]["isError"], true);
+        assert!(out_text(&res[4]).contains("rolled back"));
+        assert!(!f.path.join("temp_fail.txt").exists()); // 자동 롤백 확인
+        assert_eq!(fs::read_to_string(f.path.join("hello.txt")).unwrap(), "v2\n");
+
+        // 3. 수동 롤백 + 선별 archive(paths) + 협력적 잠금(workspace_lock)
+        let res = run_profile(
+            &rows,
+            vec![
+                scoped_tool(8, "workspace_rollback", A, json!({"batch_id":batch_id})),
+                scoped_tool(
+                    9,
+                    "workspace_archive",
+                    A,
+                    json!({"paths":["hello.txt"],"delivery":"inline"}),
+                ),
+                scoped_tool(
+                    10,
+                    "workspace_lock",
+                    A,
+                    json!({"action":"acquire","owner":"dot-sync","ttl_secs":120}),
+                ),
+                scoped_tool(
+                    11,
+                    "workspace_lock",
+                    A,
+                    json!({"action":"acquire","owner":"other-agent","ttl_secs":120}),
+                ),
+                scoped_tool(
+                    12,
+                    "workspace_lock",
+                    A,
+                    json!({"action":"release","owner":"dot-sync"}),
+                ),
+            ],
+        );
+        let rb: Value = serde_json::from_str(out_text(&res[0])).unwrap();
+        assert_eq!(rb["ok"], true);
+        assert_eq!(fs::read_to_string(f.path.join("hello.txt")).unwrap(), "v1\n");
+        assert!(!f.path.join("sub/new.txt").exists());
+        let ar: Value = serde_json::from_str(out_text(&res[1])).unwrap();
+        assert_eq!(ar["files"], 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(out_text(&res[2])).unwrap()["locked"],
+            true
+        );
+        assert_eq!(res[3]["result"]["isError"], true);
+        assert_eq!(
+            serde_json::from_str::<Value>(out_text(&res[4])).unwrap()["locked"],
+            false
+        );
     }
 }

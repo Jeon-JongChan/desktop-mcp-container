@@ -304,5 +304,8 @@
   "tun.starting_lhr": "Requesting a localhost.run SSH tunnel URL...",
   "tun.running_lhr": "localhost.run tunnel connected. A new URL is issued on each start.",
   "tun.dns_unregistered": "Cloudflare temporary DNS is not registered yet (NXDOMAIN). Wait a moment or switch to localhost.run mode.",
-  "tun.spawn_ssh_err": "Failed to launch system SSH client (ssh): {0}"
+  "tun.spawn_ssh_err": "Failed to launch system SSH client (ssh): {0}",
+  "log.mcpBatch": "Batch apply",
+  "log.mcpRollback": "Batch rollback",
+  "log.mcpLock": "Workspace lock"
 }

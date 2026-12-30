@@ -304,5 +304,8 @@
   "tun.starting_lhr": "正在获取 localhost.run SSH 隧道地址...",
   "tun.running_lhr": "localhost.run 隧道已连接，每次重启都会分配新地址。",
   "tun.dns_unregistered": "Cloudflare 临时 DNS 尚未注册（NXDOMAIN）。请稍候或切换为 localhost.run 模式。",
-  "tun.spawn_ssh_err": "无法启动系统 SSH 客户端（ssh）：{0}"
+  "tun.spawn_ssh_err": "无法启动系统 SSH 客户端（ssh）：{0}",
+  "log.mcpBatch": "批量应用",
+  "log.mcpRollback": "回滚恢复",
+  "log.mcpLock": "工作区锁"
 }

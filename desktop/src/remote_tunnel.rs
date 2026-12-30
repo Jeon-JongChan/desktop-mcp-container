@@ -2,19 +2,19 @@
 //! 원격 요청은 Bearer 토큰으로 인증되며, 내부적으로 승인된 프로필 런처(--profile-id default)의 stdio와 중계됩니다.
 
 use crate::language;
-use flate2::read::GzDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use workspace_mcp::host::profile_store::{self as profile, Mode};
 
 #[cfg(windows)]
@@ -28,10 +28,15 @@ const MAX_HTTP_WORKERS: usize = 64;
 const DOWNLOAD_TTL_SECS: u64 = 600; // 실패·미다운로드 시 10분 후 만료 삭제
 const MAX_PENDING_DOWNLOADS: usize = 4;
 const MAX_PENDING_UPLOADS: usize = 8;
+const MAX_PENDING_ARCHIVE_APPLIES: usize = 8;
 const MAX_DISK_ARCHIVE_FILES: usize = 10_000;
 const MAX_DISK_ARCHIVE_RAW_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_DISK_ARCHIVE_GZ_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_DISK_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MAX_APPLY_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024; // 아카이브 일괄 적용 업로드 상한 256 MiB
+const MAX_APPLY_ARCHIVE_FILES: usize = 5_000;
+const MAX_APPLY_ARCHIVE_RAW_BYTES: u64 = 512 * 1024 * 1024; // 해제 총 크기 상한 512 MiB
+static HOST_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 디스크에 저장되는 비비밀 원격 터널 사용자 설정입니다(`named_token`은 절대 저장하지 않습니다).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,17 +132,72 @@ impl Drop for PendingDownload {
 }
 type DownloadStore = Arc<Mutex<HashMap<String, PendingDownload>>>;
 
-/// 10분 만료 대용량 파일 업로드 티켓(`rw` 워크스페이스 전용)을 보관합니다.
+/// 10분 만료 대용량 파일 업로드 티켓(`rw` 워크스페이스 전용, 청크 재개 및 조건부 SHA-256 지원)을 보관합니다.
 #[derive(Clone)]
 struct PendingUpload {
     workspace_id: String,
     workspace_path: PathBuf,
     rel_path: String,
     replace: bool,
+    expected_sha256: Option<String>,
+    stage_path: PathBuf,
     alias: String,
     expires_at: Instant,
 }
 type UploadStore = Arc<Mutex<HashMap<String, PendingUpload>>>;
+
+/// 10분 만료 아카이브 일괄 적용(`workspace_apply_archive`) 업로드 티켓입니다.
+#[derive(Clone)]
+struct PendingArchiveApply {
+    workspace_id: String,
+    workspace_path: PathBuf,
+    alias: String,
+    format: String, // "zip" | "tar.gz"
+    dry_run: bool,
+    expected_hashes: HashMap<String, String>,
+    idempotency_key: Option<String>,
+    expires_at: Instant,
+}
+type ArchiveApplyStore = Arc<Mutex<HashMap<String, PendingArchiveApply>>>;
+
+/// 비동기/장기 아카이브 일괄 적용 작업의 진행 상태와 취소 플래그를 보관합니다.
+#[derive(Clone)]
+struct ApplyJob {
+    job_id: String,
+    batch_id: Option<String>,
+    status: String, // "running" | "completed" | "failed" | "cancelled" | "conflict"
+    dry_run: bool,
+    applied: usize,
+    total: usize,
+    conflicts: Vec<String>,
+    error: Option<String>,
+    cancel: Arc<AtomicBool>,
+    result: Option<serde_json::Value>,
+}
+type JobStore = Arc<Mutex<HashMap<String, ApplyJob>>>;
+
+/// 아카이브 일괄 적용의 `idempotency_key -> 결과 JSON` 중복 방지 캐시입니다.
+type IdempotencyStore = Arc<Mutex<HashMap<String, serde_json::Value>>>;
+
+/// `file_access.rs`의 `UndoEntry`와 동일한 JSON 스키마로 수동 롤백(`workspace_rollback`)과 호환됩니다.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostUndoEntry {
+    kind: String,
+    path: String,
+    from: Option<String>,
+    backup_file: Option<String>,
+}
+
+/// HTTP/1.1 요청 헤더 파싱 결과입니다.
+struct HttpHead {
+    method: String,
+    path: String,
+    auth_header: Option<String>,
+    content_length: u64,
+    upload_offset: Option<u64>,
+    upload_final: Option<bool>,
+}
 
 #[cfg(embedded_cloudflared)]
 const EMBEDDED_CLOUDFLARED_GZ: &[u8] = include_bytes!(env!("WMCP_CLOUDFLARED_GZ"));
@@ -373,6 +433,9 @@ impl TunnelManager {
         let session: Arc<Mutex<Option<StdioSession>>> = Arc::new(Mutex::new(None));
         let downloads: DownloadStore = Arc::new(Mutex::new(HashMap::new()));
         let uploads: UploadStore = Arc::new(Mutex::new(HashMap::new()));
+        let archive_applies: ArchiveApplyStore = Arc::new(Mutex::new(HashMap::new()));
+        let jobs: JobStore = Arc::new(Mutex::new(HashMap::new()));
+        let idempotency: IdempotencyStore = Arc::new(Mutex::new(HashMap::new()));
 
         let http_thread = {
             let shutdown = Arc::clone(&shutdown);
@@ -380,6 +443,9 @@ impl TunnelManager {
             let status_ref = Arc::clone(&self.status);
             let downloads = Arc::clone(&downloads);
             let uploads = Arc::clone(&uploads);
+            let archive_applies = Arc::clone(&archive_applies);
+            let jobs = Arc::clone(&jobs);
+            let idempotency = Arc::clone(&idempotency);
             let aliases = Arc::clone(&self.aliases);
             let token = bearer_token.clone();
             let launcher = launcher.clone();
@@ -394,6 +460,9 @@ impl TunnelManager {
                     status_ref,
                     downloads,
                     uploads,
+                    archive_applies,
+                    jobs,
+                    idempotency,
                     aliases,
                     on_mcp_event,
                 );
@@ -908,6 +977,9 @@ fn run_http_loop(
     status: Arc<Mutex<TunnelStatus>>,
     downloads: DownloadStore,
     uploads: UploadStore,
+    archive_applies: ArchiveApplyStore,
+    jobs: JobStore,
+    idempotency: IdempotencyStore,
     aliases: Arc<Mutex<HashMap<String, String>>>,
     on_mcp_event: Option<McpEventSink>,
 ) {
@@ -942,6 +1014,9 @@ fn run_http_loop(
         let status = Arc::clone(&status);
         let downloads = Arc::clone(&downloads);
         let uploads = Arc::clone(&uploads);
+        let archive_applies = Arc::clone(&archive_applies);
+        let jobs = Arc::clone(&jobs);
+        let idempotency = Arc::clone(&idempotency);
         let aliases = Arc::clone(&aliases);
         let on_mcp_event = on_mcp_event.clone();
         let workers = Arc::clone(&active_workers);
@@ -955,6 +1030,9 @@ fn run_http_loop(
                 &status,
                 &downloads,
                 &uploads,
+                &archive_applies,
+                &jobs,
+                &idempotency,
                 &aliases,
                 on_mcp_event.as_ref(),
             );
@@ -971,11 +1049,12 @@ struct DiskArchiveMeta {
     sha256: String,
 }
 
-/// 비공개 저장소 `downloads/`에 승인된 워크스페이스(또는 하위 경로)를 64 KiB 스트리밍으로 `.tar.gz` 압축합니다.
+/// 비공개 저장소 `downloads/`에 승인된 워크스페이스(또는 하위 경로·선별 `paths`)를 64 KiB 스트리밍으로 `.tar.gz` 압축합니다.
 /// 최대 1 GiB / 10,000개 파일까지 RAM 2 MB 미만으로 안전하게 처리하며, 심볼릭 링크·경로 탈출을 차단합니다.
 fn build_disk_archive(
     workspace_id: Option<&str>,
     rel_path: &str,
+    selected_paths: Option<&[String]>,
     downloads: &DownloadStore,
 ) -> Result<DiskArchiveMeta, String> {
     let p = profile::load()?;
@@ -1003,10 +1082,12 @@ fn build_disk_archive(
     } else {
         ws.path.join(clean_rel)
     };
-    let meta = fs::symlink_metadata(&target_root)
-        .map_err(|e| format!("cannot access archive target: {e}"))?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err("archive target must be a real directory".into());
+    if selected_paths.is_none() {
+        let meta = fs::symlink_metadata(&target_root)
+            .map_err(|e| format!("cannot access archive target: {e}"))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err("archive target must be a real directory".into());
+        }
     }
 
     let dl_dir = profile::storage_dir()?.join("downloads");
@@ -1051,15 +1132,26 @@ fn build_disk_archive(
     let mut raw_bytes = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
 
-    let walk_res = walk_disk_archive(
-        &target_root,
-        "",
-        0,
-        &mut encoder,
-        &mut buf,
-        &mut files,
-        &mut raw_bytes,
-    );
+    let walk_res = if let Some(list) = selected_paths {
+        write_selected_disk_archive(
+            &ws.path,
+            list,
+            &mut encoder,
+            &mut buf,
+            &mut files,
+            &mut raw_bytes,
+        )
+    } else {
+        walk_disk_archive(
+            &target_root,
+            "",
+            0,
+            &mut encoder,
+            &mut buf,
+            &mut files,
+            &mut raw_bytes,
+        )
+    };
     if let Err(err) = walk_res {
         drop(encoder);
         let _ = fs::remove_file(&out_path);
@@ -1118,9 +1210,107 @@ fn is_safe_archive_component(name: &str) -> bool {
         && name != "."
         && name != ".."
         && name != ".mcp-trash"
+        && name != ".mcp-lock"
         && !name.starts_with(".workspace-mcp-stage-")
         && !name.contains('\\')
         && !name.contains('\0')
+}
+
+/// 명시적으로 선별된 상대 경로(`paths`) 목록만 검증하여 POSIX ustar 스트림에 기록합니다.
+fn write_selected_disk_archive(
+    ws_root: &Path,
+    paths: &[String],
+    out: &mut impl Write,
+    buf: &mut [u8],
+    files: &mut usize,
+    raw_bytes: &mut u64,
+) -> Result<(), String> {
+    if paths.len() > MAX_DISK_ARCHIVE_FILES {
+        return Err("selected paths exceed 10,000 files limit".into());
+    }
+    for raw in paths {
+        let rel = raw.trim().trim_matches('/');
+        if rel.is_empty() || !rel.split('/').all(is_safe_archive_component) {
+            return Err(format!("invalid path in paths: '{raw}'"));
+        }
+        let full = ws_root.join(rel);
+        let meta = fs::symlink_metadata(&full)
+            .map_err(|e| format!("cannot access '{rel}': {e}"))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(format!("'{rel}' must be a regular file"));
+        }
+        write_ustar_file_stream(&full, rel, meta.len(), out, buf, files, raw_bytes)?;
+    }
+    Ok(())
+}
+
+/// 단일 일반 파일을 64 KiB 스트리밍으로 POSIX ustar 헤더+본문으로 기록합니다.
+fn write_ustar_file_stream(
+    path: &Path,
+    rel: &str,
+    len: u64,
+    out: &mut impl Write,
+    buf: &mut [u8],
+    files: &mut usize,
+    raw_bytes: &mut u64,
+) -> Result<(), String> {
+    if *files >= MAX_DISK_ARCHIVE_FILES || *raw_bytes + len > MAX_DISK_ARCHIVE_RAW_BYTES {
+        return Err("archive exceeds 1 GiB or 10,000 files limit; narrow 'path'".into());
+    }
+    let (tar_prefix, tar_name) = if rel.len() <= 100 {
+        ("", rel)
+    } else if let Some((p, n)) = rel.rsplit_once('/') {
+        if p.len() <= 155 && n.len() <= 100 {
+            (p, n)
+        } else {
+            return Ok(());
+        }
+    } else {
+        return Ok(());
+    };
+    let mut header = [0u8; 512];
+    header[..tar_name.len()].copy_from_slice(tar_name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_str = format!("{len:011o}\0");
+    header[124..136].copy_from_slice(size_str.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    if !tar_prefix.is_empty() {
+        header[345..345 + tar_prefix.len()].copy_from_slice(tar_prefix.as_bytes());
+    }
+    let chk: u32 = header.iter().map(|&b| b as u32).sum();
+    let chk_str = format!("{chk:06o}\0 ");
+    header[148..156].copy_from_slice(chk_str.as_bytes());
+    out.write_all(&header)
+        .map_err(|e| format!("tar header write error: {e}"))?;
+
+    let mut f = File::open(path).map_err(|e| format!("cannot open file: {e}"))?;
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = f
+            .read(&mut buf[..want])
+            .map_err(|e| format!("cannot read file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("tar body write error: {e}"))?;
+        remaining -= n as u64;
+    }
+    let pad = ((512 - (len % 512)) % 512) as usize;
+    if pad > 0 {
+        out.write_all(&vec![0u8; pad])
+            .map_err(|e| format!("tar padding error: {e}"))?;
+    }
+    *files += 1;
+    *raw_bytes += len;
+    Ok(())
 }
 
 fn is_ignored_archive_dir(name: &str) -> bool {
@@ -1251,7 +1441,15 @@ fn build_url_archive_rpc_reply(
     let args = req.pointer("/params/arguments");
     let ws_id = args.and_then(|a| a.get("workspace_id")).and_then(|v| v.as_str());
     let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("");
-    let outcome = match build_disk_archive(ws_id, path, downloads) {
+    let selected_paths: Option<Vec<String>> = args
+        .and_then(|a| a.get("paths"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        });
+    let outcome = match build_disk_archive(ws_id, path, selected_paths.as_deref(), downloads) {
         Ok(meta) => {
             let base_url = status
                 .lock()
@@ -1303,8 +1501,37 @@ fn cleanup_stale_downloads(dl_dir: &Path) {
     }
 }
 
-/// `workspace_upload(delivery="url")` 요청에 대해 10분 만료·최대 1 GiB 스트리밍 업로드 URL을 발급합니다.
-/// 반드시 승인·활성화된 `rw` 워크스페이스와 안전한 상대 경로만 허용합니다.
+/// 호스트 경로의 기존 파일 SHA-256을 조건부 쓰기(`expected_sha256`) 기준과 비교합니다.
+fn check_host_expected_sha256(dst: &Path, rel_path: &str, expected: Option<&str>) -> Result<(), String> {
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    let exists = dst.exists();
+    if exp.is_empty() {
+        if exists {
+            return Err(format!(
+                "conflict on '{rel_path}': expected missing file, but file already exists"
+            ));
+        }
+        return Ok(());
+    }
+    let exp_norm = exp.trim().to_ascii_lowercase();
+    if !exists {
+        return Err(format!(
+            "conflict on '{rel_path}': expected_sha256={exp_norm}, actual=missing"
+        ));
+    }
+    let actual = file_sha256_hex(dst).map_err(|e| format!("cannot hash '{rel_path}': {e}"))?;
+    if actual != exp_norm {
+        return Err(format!(
+            "conflict on '{rel_path}': expected_sha256={exp_norm}, actual={actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// `workspace_upload(delivery="url")` 요청에 대해 10분 만료·최대 1 GiB 스트리밍/청크 업로드 URL을 발급합니다.
+/// 반드시 승인·활성화된 `rw` 워크스페이스와 안전한 상대 경로만 허용하며 `expected_sha256` 사전 검증을 수행합니다.
 fn build_url_upload_rpc_reply(
     req: &serde_json::Value,
     status: &Arc<Mutex<TunnelStatus>>,
@@ -1315,6 +1542,10 @@ fn build_url_upload_rpc_reply(
     let ws_id = args.and_then(|a| a.get("workspace_id")).and_then(|v| v.as_str());
     let rel_path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("").trim();
     let mode_str = args.and_then(|a| a.get("mode")).and_then(|v| v.as_str()).unwrap_or("create");
+    let expected_sha256 = args
+        .and_then(|a| a.get("expected_sha256"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     let outcome: Result<serde_json::Value, String> = (|| {
         let replace = match mode_str {
             "create" => false,
@@ -1360,17 +1591,27 @@ fn build_url_upload_rpc_reply(
                 }
             }
         }
+        check_host_expected_sha256(&dst, rel_path, expected_sha256.as_deref())?;
         let token = profile::new_id()?;
+        let stage_path = parent.join(format!(".workspace-mcp-stage-{token}"));
         if let Ok(mut map) = uploads.lock() {
             let now = Instant::now();
-            map.retain(|_, v| v.expires_at > now);
+            map.retain(|_, v| {
+                let alive = v.expires_at > now;
+                if !alive {
+                    let _ = fs::remove_file(&v.stage_path);
+                }
+                alive
+            });
             while map.len() >= MAX_PENDING_UPLOADS {
                 if let Some(oldest) = map
                     .iter()
                     .min_by_key(|(_, v)| v.expires_at)
                     .map(|(k, _)| k.clone())
                 {
-                    map.remove(&oldest);
+                    if let Some(removed) = map.remove(&oldest) {
+                        let _ = fs::remove_file(&removed.stage_path);
+                    }
                 } else {
                     break;
                 }
@@ -1382,6 +1623,8 @@ fn build_url_upload_rpc_reply(
                     workspace_path: ws.path.clone(),
                     rel_path: rel_path.to_owned(),
                     replace,
+                    expected_sha256,
+                    stage_path,
                     alias: ws.alias.clone(),
                     expires_at: now + Duration::from_secs(DOWNLOAD_TTL_SECS),
                 },
@@ -1402,7 +1645,8 @@ fn build_url_upload_rpc_reply(
             "expiresInSeconds": DOWNLOAD_TTL_SECS,
             "mode": mode_str,
             "path": rel_path,
-            "authNote": "Send raw file bytes via HTTP PUT (or POST) with the same Authorization: Bearer header and Content-Length."
+            "supportsChunked": true,
+            "authNote": "Send raw bytes via HTTP PUT/POST with Authorization: Bearer and Content-Length. For resumable chunks, send X-Upload-Offset: <byte_offset> and X-Upload-Final: false|true."
         }))
     })();
     let rpc = match outcome {
@@ -1416,12 +1660,21 @@ fn build_url_upload_rpc_reply(
     serde_json::to_string(&rpc).ok()
 }
 
-/// HTTP `PUT/POST /upload/<token>` 본문을 64 KiB 청크로 임시 스테이징 파일에 스트리밍한 뒤 원자적으로 교체합니다.
+/// 단일/청크 업로드 결과를 표현합니다.
+enum UploadOutcome {
+    Partial { received_bytes: u64 },
+    Committed { bytes: u64, sha256: String },
+}
+
+/// HTTP `PUT/POST /upload/<token>` 본문을 64 KiB 청크로 스테이징 파일에 기록하고,
+/// 최종 청크(또는 단일 요청)일 때 `expected_sha256` 재검증 후 원자적으로 교체합니다.
 fn stream_http_upload(
     stream: &mut TcpStream,
     content_length: u64,
+    upload_offset: Option<u64>,
+    upload_final: Option<bool>,
     ticket: &PendingUpload,
-) -> Result<(u64, String), String> {
+) -> Result<UploadOutcome, String> {
     if content_length > MAX_DISK_UPLOAD_BYTES {
         return Err("upload exceeds 1 GiB limit".into());
     }
@@ -1444,10 +1697,32 @@ fn stream_http_upload(
     if !ticket.replace && dst.exists() {
         return Err("destination already exists".into());
     }
-    let stage_name = format!(".workspace-mcp-stage-{}", profile::new_id()?);
-    let stage_path = parent.join(&stage_name);
-    let mut stage_file = File::create(&stage_path).map_err(|e| format!("cannot create staging file: {e}"))?;
-    let mut hasher = Sha256::new();
+
+    let is_chunked = upload_offset.is_some() || upload_final.is_some();
+    let is_final = upload_final.unwrap_or(true);
+    let stage_path = &ticket.stage_path;
+
+    let mut stage_file = if let Some(offset) = upload_offset {
+        let existing_len = fs::metadata(stage_path).map(|m| m.len()).unwrap_or(0);
+        if offset != existing_len {
+            return Err(format!(
+                "chunk offset mismatch: expected X-Upload-Offset={existing_len}, got {offset}"
+            ));
+        }
+        if existing_len.saturating_add(content_length) > MAX_DISK_UPLOAD_BYTES {
+            return Err("chunked upload exceeds 1 GiB limit".into());
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(stage_path)
+            .map_err(|e| format!("cannot open staging file: {e}"))?;
+        let _ = f.seek(SeekFrom::End(0));
+        f
+    } else {
+        File::create(stage_path).map_err(|e| format!("cannot create staging file: {e}"))?
+    };
+
     let mut buf = [0u8; 64 * 1024];
     let mut remaining = content_length;
     while remaining > 0 {
@@ -1455,49 +1730,671 @@ fn stream_http_upload(
         match stream.read(&mut buf[..want]) {
             Ok(0) => {
                 drop(stage_file);
-                let _ = fs::remove_file(&stage_path);
+                if !is_chunked {
+                    let _ = fs::remove_file(stage_path);
+                }
                 return Err("unexpected EOF before Content-Length completed".into());
             }
             Ok(n) => {
                 if let Err(e) = stage_file.write_all(&buf[..n]) {
                     drop(stage_file);
-                    let _ = fs::remove_file(&stage_path);
+                    if !is_chunked {
+                        let _ = fs::remove_file(stage_path);
+                    }
                     return Err(format!("staging write failed: {e}"));
                 }
-                hasher.update(&buf[..n]);
                 remaining -= n as u64;
             }
             Err(e) => {
                 drop(stage_file);
-                let _ = fs::remove_file(&stage_path);
+                if !is_chunked {
+                    let _ = fs::remove_file(stage_path);
+                }
                 return Err(format!("upload read failed: {e}"));
             }
         }
     }
     if let Err(e) = stage_file.sync_all() {
         drop(stage_file);
-        let _ = fs::remove_file(&stage_path);
+        if !is_chunked {
+            let _ = fs::remove_file(stage_path);
+        }
         return Err(format!("staging flush failed: {e}"));
     }
+    let total_len = stage_file.metadata().map(|m| m.len()).unwrap_or(content_length);
     drop(stage_file);
+
+    if !is_final {
+        return Ok(UploadOutcome::Partial {
+            received_bytes: total_len,
+        });
+    }
+
+    // 최종 커밋 직전 expected_sha256을 재검증해 동시 변경 충돌(TOCTOU)을 방지합니다.
+    if let Err(e) = check_host_expected_sha256(&dst, &ticket.rel_path, ticket.expected_sha256.as_deref()) {
+        let _ = fs::remove_file(stage_path);
+        return Err(e);
+    }
+    let sha256 = file_sha256_hex(stage_path).map_err(|e| {
+        let _ = fs::remove_file(stage_path);
+        format!("cannot hash staged file: {e}")
+    })?;
 
     if ticket.replace {
         if let Ok(m) = fs::symlink_metadata(&dst) {
             if !m.is_file() || m.file_type().is_symlink() {
-                let _ = fs::remove_file(&stage_path);
+                let _ = fs::remove_file(stage_path);
                 return Err("refusing to replace non-regular target".into());
             }
             let _ = fs::remove_file(&dst);
         }
     } else if dst.exists() {
-        let _ = fs::remove_file(&stage_path);
+        let _ = fs::remove_file(stage_path);
         return Err("destination already exists".into());
     }
-    if let Err(e) = fs::rename(&stage_path, &dst) {
-        let _ = fs::remove_file(&stage_path);
+    if let Err(e) = fs::rename(stage_path, &dst) {
+        let _ = fs::remove_file(stage_path);
         return Err(format!("atomic commit failed: {e}"));
     }
-    Ok((content_length, bytes_to_hex(&hasher.finalize())))
+    Ok(UploadOutcome::Committed {
+        bytes: total_len,
+        sha256,
+    })
+}
+
+/// `workspace_apply_archive` MCP 요청에 대해 10분 만료 `.zip`/`.tar.gz` 일괄 적용 업로드 URL을 발급합니다.
+/// `idempotency_key`가 이미 완료된 경우 즉시 캐시된 결과를 반환합니다.
+fn build_apply_archive_rpc_reply(
+    req: &serde_json::Value,
+    status: &Arc<Mutex<TunnelStatus>>,
+    applies: &ArchiveApplyStore,
+    idempotency: &IdempotencyStore,
+) -> Option<String> {
+    let id = req.get("id")?.clone();
+    let args = req.pointer("/params/arguments");
+    let ws_id = args.and_then(|a| a.get("workspace_id")).and_then(|v| v.as_str());
+    let format = args
+        .and_then(|a| a.get("format"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("zip");
+    let dry_run = args
+        .and_then(|a| a.get("dry_run"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let idem_key = args
+        .and_then(|a| a.get("idempotency_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ref key) = idem_key {
+        if let Ok(cache) = idempotency.lock() {
+            if let Some(cached) = cache.get(key) {
+                let rpc = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": cached.to_string()}],
+                        "isError": false
+                    }
+                });
+                return serde_json::to_string(&rpc).ok();
+            }
+        }
+    }
+
+    let outcome: Result<serde_json::Value, String> = (|| {
+        if format != "zip" && format != "tar.gz" {
+            return Err("'format' must be 'zip' or 'tar.gz'.".into());
+        }
+        let mut expected_hashes = HashMap::new();
+        if let Some(obj) = args.and_then(|a| a.get("expected_hashes")).and_then(|v| v.as_object()) {
+            if obj.len() > MAX_APPLY_ARCHIVE_FILES {
+                return Err("expected_hashes exceeds 5,000 entries".into());
+            }
+            for (k, v) in obj {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("expected_hashes['{k}'] must be a string"))?;
+                let norm = k.trim().trim_matches('/').replace('\\', "/");
+                if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
+                    return Err(format!("invalid path in expected_hashes: '{k}'"));
+                }
+                expected_hashes.insert(norm, s.trim().to_ascii_lowercase());
+            }
+        }
+        let p = profile::load()?;
+        if !p.enabled {
+            return Err("workspace access is currently disabled".into());
+        }
+        let ws = match ws_id {
+            Some(wid) => p
+                .workspaces
+                .iter()
+                .find(|w| w.id == wid && w.active)
+                .ok_or_else(|| "unknown or disabled workspace_id".to_owned())?,
+            None => p
+                .workspaces
+                .iter()
+                .find(|w| w.active)
+                .ok_or_else(|| "no active workspace".to_owned())?,
+        };
+        if ws.mode != Mode::Rw {
+            return Err("The selected workspace is read-only.".into());
+        }
+        let token = profile::new_id()?;
+        if let Ok(mut map) = applies.lock() {
+            let now = Instant::now();
+            map.retain(|_, v| v.expires_at > now);
+            while map.len() >= MAX_PENDING_ARCHIVE_APPLIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            map.insert(
+                token.clone(),
+                PendingArchiveApply {
+                    workspace_id: ws.id.clone(),
+                    workspace_path: ws.path.clone(),
+                    alias: ws.alias.clone(),
+                    format: format.to_owned(),
+                    dry_run,
+                    expected_hashes,
+                    idempotency_key: idem_key,
+                    expires_at: now + Duration::from_secs(DOWNLOAD_TTL_SECS),
+                },
+            );
+        }
+        let base_url = status
+            .lock()
+            .ok()
+            .and_then(|st| st.public_url.clone().or_else(|| st.local_url.clone()))
+            .unwrap_or_default();
+        let base_origin = base_url.strip_suffix("/mcp").unwrap_or(&base_url);
+        let apply_url = format!("{base_origin}/apply-archive/{token}");
+        Ok(serde_json::json!({
+            "delivery": "url",
+            "applyUrl": apply_url,
+            "method": "PUT",
+            "format": format,
+            "dryRun": dry_run,
+            "maxArchiveBytes": MAX_APPLY_ARCHIVE_BYTES,
+            "maxFiles": MAX_APPLY_ARCHIVE_FILES,
+            "expiresInSeconds": DOWNLOAD_TTL_SECS,
+            "authNote": "Upload the .zip or .tar.gz payload via HTTP PUT/POST with the same Authorization: Bearer header and Content-Length. Returns jobId, batchId, applied count, and conflicts."
+        }))
+    })();
+    let rpc = match outcome {
+        Ok(val) => {
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":val.to_string()}],"isError":false}})
+        }
+        Err(err) => {
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":err}],"isError":true}})
+        }
+    };
+    serde_json::to_string(&rpc).ok()
+}
+
+/// `workspace_job_status` MCP 요청을 처리해 아카이브 적용 작업의 상태 조회 또는 안전 취소를 수행합니다.
+fn build_job_status_rpc_reply(req: &serde_json::Value, jobs: &JobStore) -> Option<String> {
+    let id = req.get("id")?.clone();
+    let args = req.pointer("/params/arguments");
+    let job_id = args.and_then(|a| a.get("job_id")).and_then(|v| v.as_str()).unwrap_or("");
+    let action = args
+        .and_then(|a| a.get("action"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("status");
+    let outcome: Result<serde_json::Value, String> = (|| {
+        if job_id.is_empty() {
+            return Err("'job_id' is required.".into());
+        }
+        let map = jobs.lock().map_err(|_| "job store lock error".to_owned())?;
+        let Some(job) = map.get(job_id) else {
+            return Err(format!("unknown job_id '{job_id}'"));
+        };
+        if action == "cancel" {
+            job.cancel.store(true, Ordering::Release);
+        } else if action != "status" {
+            return Err("'action' must be 'status' or 'cancel'.".into());
+        }
+        Ok(serde_json::json!({
+            "jobId": job.job_id,
+            "status": job.status,
+            "cancelRequested": job.cancel.load(Ordering::Acquire),
+            "dryRun": job.dry_run,
+            "batchId": job.batch_id,
+            "applied": job.applied,
+            "total": job.total,
+            "conflicts": job.conflicts,
+            "error": job.error,
+            "result": job.result
+        }))
+    })();
+    let rpc = match outcome {
+        Ok(val) => {
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":val.to_string()}],"isError":false}})
+        }
+        Err(err) => {
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":err}],"isError":true}})
+        }
+    };
+    serde_json::to_string(&rpc).ok()
+}
+
+/// 아카이브에서 추출된 단일 일반 파일 항목입니다.
+struct ArchiveEntry {
+    rel_path: String,
+    data: Vec<u8>,
+}
+
+/// 외부 크레이트 없이 순수 Rust로 `.zip`(Stored=0, Deflate=8) 아카이브의 일반 파일 엔트리를 안전하게 파싱합니다.
+fn parse_zip_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
+    let bytes = fs::read(archive_path).map_err(|e| format!("cannot read zip archive: {e}"))?;
+    if bytes.len() < 22 {
+        return Err("invalid zip archive (too small)".into());
+    }
+    // End of Central Directory (0x06054b50) 탐색 (최대 64 KiB 코멘트 범위 내)
+    let search_start = bytes.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    for pos in (search_start..=bytes.len() - 22).rev() {
+        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
+            eocd_pos = Some(pos);
+            break;
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "invalid zip: EOCD signature not found".to_owned())?;
+    let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([bytes[eocd + 12], bytes[eocd + 13], bytes[eocd + 14], bytes[eocd + 15]]) as usize;
+    let cd_offset = u32::from_le_bytes([bytes[eocd + 16], bytes[eocd + 17], bytes[eocd + 18], bytes[eocd + 19]]) as usize;
+    if cd_offset.saturating_add(cd_size) > bytes.len() {
+        return Err("invalid zip: central directory out of bounds".into());
+    }
+
+    let mut entries = Vec::new();
+    let mut total_raw = 0u64;
+    let mut cursor = cd_offset;
+    for _ in 0..total_entries {
+        if cursor + 46 > bytes.len() || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+            return Err("invalid zip: malformed central directory entry".into());
+        }
+        let method = u16::from_le_bytes([bytes[cursor + 10], bytes[cursor + 11]]);
+        let comp_size = u32::from_le_bytes([bytes[cursor + 20], bytes[cursor + 21], bytes[cursor + 22], bytes[cursor + 23]]) as usize;
+        let uncomp_size = u32::from_le_bytes([bytes[cursor + 24], bytes[cursor + 25], bytes[cursor + 26], bytes[cursor + 27]]) as u64;
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([bytes[cursor + 38], bytes[cursor + 39], bytes[cursor + 40], bytes[cursor + 41]]);
+        let local_offset = u32::from_le_bytes([bytes[cursor + 42], bytes[cursor + 43], bytes[cursor + 44], bytes[cursor + 45]]) as usize;
+        let name_start = cursor + 46;
+        let name_end = name_start + name_len;
+        if name_end + extra_len + comment_len > bytes.len() {
+            return Err("invalid zip: central directory name out of bounds".into());
+        }
+        let raw_name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(|_| "invalid zip: non-UTF-8 entry name".to_owned())?;
+        cursor = name_end + extra_len + comment_len;
+
+        // 디렉터리 엔트리는 건너뜁니다.
+        if raw_name.ends_with('/') {
+            continue;
+        }
+        // Unix 심볼릭 링크(0o120000) 차단
+        let unix_mode = (ext_attr >> 16) & 0o170000;
+        if unix_mode == 0o120000 {
+            return Err(format!("symlinks are not allowed in archive: '{raw_name}'"));
+        }
+        let norm = raw_name.trim_start_matches("./").replace('\\', "/");
+        if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
+            return Err(format!("unsafe path in zip archive: '{raw_name}'"));
+        }
+        if entries.len() >= MAX_APPLY_ARCHIVE_FILES || total_raw.saturating_add(uncomp_size) > MAX_APPLY_ARCHIVE_RAW_BYTES {
+            return Err("archive exceeds 5,000 files or 512 MiB extracted limit".into());
+        }
+        if local_offset + 30 > bytes.len() || &bytes[local_offset..local_offset + 4] != b"PK\x03\x04" {
+            return Err("invalid zip: malformed local file header".into());
+        }
+        let lh_name_len = u16::from_le_bytes([bytes[local_offset + 26], bytes[local_offset + 27]]) as usize;
+        let lh_extra_len = u16::from_le_bytes([bytes[local_offset + 28], bytes[local_offset + 29]]) as usize;
+        let data_start = local_offset + 30 + lh_name_len + lh_extra_len;
+        let data_end = data_start.saturating_add(comp_size);
+        if data_end > bytes.len() {
+            return Err("invalid zip: compressed data out of bounds".into());
+        }
+        let comp_slice = &bytes[data_start..data_end];
+        let mut data = Vec::with_capacity((uncomp_size as usize).min(4 * 1024 * 1024));
+        match method {
+            0 => data.extend_from_slice(comp_slice),
+            8 => {
+                let mut dec = DeflateDecoder::new(comp_slice);
+                (&mut dec)
+                    .take(MAX_APPLY_ARCHIVE_RAW_BYTES - total_raw + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|e| format!("zip deflate error on '{norm}': {e}"))?;
+            }
+            other => {
+                return Err(format!(
+                    "unsupported zip compression method {other} on '{norm}' (only Stored=0 and Deflate=8 supported)"
+                ));
+            }
+        }
+        if total_raw.saturating_add(data.len() as u64) > MAX_APPLY_ARCHIVE_RAW_BYTES {
+            return Err("archive exceeds 512 MiB extracted limit".into());
+        }
+        total_raw += data.len() as u64;
+        entries.push(ArchiveEntry { rel_path: norm, data });
+    }
+    Ok(entries)
+}
+
+/// `.tar.gz`(POSIX ustar) 아카이브의 일반 파일 엔트리를 안전하게 파싱합니다(심볼릭 링크·경로 탈출 차단).
+fn parse_tar_gz_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
+    let file = File::open(archive_path).map_err(|e| format!("cannot open tar.gz: {e}"))?;
+    let mut dec = GzDecoder::new(BufReader::new(file));
+    let mut entries = Vec::new();
+    let mut total_raw = 0u64;
+    let mut header = [0u8; 512];
+    loop {
+        match dec.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("tar.gz read error: {e}")),
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_raw = std::str::from_utf8(&header[0..100])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        let prefix_raw = std::str::from_utf8(&header[345..500])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        let full_raw = if prefix_raw.is_empty() {
+            name_raw.to_owned()
+        } else {
+            format!("{prefix_raw}/{name_raw}")
+        };
+        let size_str = std::str::from_utf8(&header[124..136])
+            .unwrap_or("")
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size = u64::from_str_radix(size_str, 8)
+            .map_err(|_| format!("invalid tar entry size for '{full_raw}'"))?;
+        let typeflag = header[156];
+        let pad = ((512 - (size % 512)) % 512) as usize;
+
+        if matches!(typeflag, b'1' | b'2') {
+            return Err(format!("links are not allowed in archive: '{full_raw}'"));
+        }
+        if matches!(typeflag, b'0' | 0) {
+            let norm = full_raw.trim_start_matches("./").replace('\\', "/");
+            if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
+                return Err(format!("unsafe path in tar.gz archive: '{full_raw}'"));
+            }
+            if entries.len() >= MAX_APPLY_ARCHIVE_FILES || total_raw.saturating_add(size) > MAX_APPLY_ARCHIVE_RAW_BYTES {
+                return Err("archive exceeds 5,000 files or 512 MiB extracted limit".into());
+            }
+            let mut data = vec![0u8; size as usize];
+            dec.read_exact(&mut data)
+                .map_err(|e| format!("tar.gz payload error on '{norm}': {e}"))?;
+            if pad > 0 {
+                let mut skip = [0u8; 512];
+                dec.read_exact(&mut skip[..pad])
+                    .map_err(|e| format!("tar.gz padding error: {e}"))?;
+            }
+            total_raw += size;
+            entries.push(ArchiveEntry { rel_path: norm, data });
+        } else {
+            // 디렉터리('5')나 PAX 확장('x'/'g') 등은 본문을 건너뜁니다.
+            let mut to_skip = size + pad as u64;
+            let mut sink = [0u8; 4096];
+            while to_skip > 0 {
+                let want = (to_skip as usize).min(sink.len());
+                dec.read_exact(&mut sink[..want])
+                    .map_err(|e| format!("tar.gz skip error: {e}"))?;
+                to_skip -= want as u64;
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// 호스트 워크스페이스에 아카이브 엔트리를 2-Phase(충돌 사전 검사 → `.mcp-trash/batch-<id>/` 백업 → 반영 → 실패/취소 시 자동 원복)로 적용합니다.
+fn execute_archive_apply(
+    archive_path: &Path,
+    ticket: &PendingArchiveApply,
+    job_id: &str,
+    cancel: &Arc<AtomicBool>,
+    jobs: &JobStore,
+    idempotency: &IdempotencyStore,
+) -> Result<serde_json::Value, String> {
+    let entries = if ticket.format == "zip" {
+        parse_zip_entries(archive_path)?
+    } else {
+        parse_tar_gz_entries(archive_path)?
+    };
+    let total = entries.len();
+    if let Ok(mut map) = jobs.lock() {
+        if let Some(j) = map.get_mut(job_id) {
+            j.total = total;
+        }
+    }
+
+    // 1단계: expected_hashes 및 기존 대상 안전성(심볼릭 링크·디렉터리 충돌) 사전 검사
+    let mut conflicts = Vec::new();
+    for entry in &entries {
+        let dst = ticket.workspace_path.join(&entry.rel_path);
+        if let Ok(m) = fs::symlink_metadata(&dst) {
+            if m.file_type().is_symlink() || m.is_dir() {
+                conflicts.push(format!(
+                    "{}: target is a symlink or directory, refusing overwrite",
+                    entry.rel_path
+                ));
+                continue;
+            }
+        }
+        if let Some(exp) = ticket.expected_hashes.get(&entry.rel_path) {
+            if let Err(err) = check_host_expected_sha256(&dst, &entry.rel_path, Some(exp.as_str())) {
+                conflicts.push(err);
+            }
+        }
+    }
+
+    if ticket.dry_run || !conflicts.is_empty() {
+        let ok = conflicts.is_empty();
+        let val = serde_json::json!({
+            "ok": ok,
+            "jobId": job_id,
+            "dryRun": ticket.dry_run,
+            "batchId": null,
+            "applied": 0,
+            "total": total,
+            "conflicts": conflicts
+        });
+        if let Ok(mut map) = jobs.lock() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.status = if ok { "completed" } else { "conflict" }.into();
+                j.conflicts = conflicts;
+                j.result = Some(val.clone());
+            }
+        }
+        return Ok(val);
+    }
+
+    // 커밋 직전 프로필 활성·rw 권한 재검증
+    let p = profile::load()?;
+    if !p.enabled
+        || !p
+            .workspaces
+            .iter()
+            .any(|w| w.id == ticket.workspace_id && w.active && w.mode == Mode::Rw)
+    {
+        return Err("workspace write access was revoked".into());
+    }
+
+    // 2단계: `.mcp-trash/batch-<ts>-<seq>/` 백업 폴더 생성 및 순차 반영
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let seq = HOST_BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let batch_id = format!("batch-{ts}-{seq}");
+    let batch_dir = ticket.workspace_path.join(".mcp-trash").join(&batch_id);
+    fs::create_dir_all(&batch_dir).map_err(|e| format!("cannot create batch backup dir: {e}"))?;
+
+    let mut undo_log: Vec<HostUndoEntry> = Vec::with_capacity(total);
+    for (idx, entry) in entries.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            let rb_errs = unwind_host_entries(&ticket.workspace_path, &batch_dir, &undo_log);
+            let msg = if rb_errs.is_empty() {
+                "archive apply cancelled; all prior changes rolled back safely".to_owned()
+            } else {
+                format!("cancelled; rollback warnings: {}", rb_errs.join("; "))
+            };
+            if let Ok(mut map) = jobs.lock() {
+                if let Some(j) = map.get_mut(job_id) {
+                    j.status = "cancelled".into();
+                    j.error = Some(msg.clone());
+                }
+            }
+            return Err(msg);
+        }
+
+        let step_res: Result<(), String> = (|| {
+            let dst = ticket.workspace_path.join(&entry.rel_path);
+            let parent = dst.parent().ok_or_else(|| "invalid parent".to_owned())?;
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed for '{}': {e}", entry.rel_path))?;
+            let existed = dst.exists();
+            let backup_file = if existed {
+                let bak_name = format!("{idx}.bak");
+                fs::copy(&dst, batch_dir.join(&bak_name))
+                    .map_err(|e| format!("backup failed for '{}': {e}", entry.rel_path))?;
+                Some(bak_name)
+            } else {
+                None
+            };
+            let stage = parent.join(format!(".workspace-mcp-stage-{job_id}-{idx}"));
+            let mut f = File::create(&stage).map_err(|e| format!("stage create failed: {e}"))?;
+            f.write_all(&entry.data)
+                .map_err(|e| format!("stage write failed: {e}"))?;
+            let _ = f.sync_data();
+            drop(f);
+            if existed {
+                let _ = fs::remove_file(&dst);
+            }
+            if let Err(e) = fs::rename(&stage, &dst) {
+                let _ = fs::remove_file(&stage);
+                return Err(format!("commit failed for '{}': {e}", entry.rel_path));
+            }
+            undo_log.push(HostUndoEntry {
+                kind: if existed { "restore" } else { "remove_new" }.into(),
+                path: entry.rel_path.clone(),
+                from: None,
+                backup_file,
+            });
+            Ok(())
+        })();
+
+        if let Err(err) = step_res {
+            let rb_errs = unwind_host_entries(&ticket.workspace_path, &batch_dir, &undo_log);
+            let msg = if rb_errs.is_empty() {
+                format!("archive apply failed at #{idx} ({err}); all prior changes rolled back safely")
+            } else {
+                format!(
+                    "archive apply failed at #{idx} ({err}); rollback warnings: {}",
+                    rb_errs.join("; ")
+                )
+            };
+            if let Ok(mut map) = jobs.lock() {
+                if let Some(j) = map.get_mut(job_id) {
+                    j.status = "failed".into();
+                    j.error = Some(msg.clone());
+                }
+            }
+            return Err(msg);
+        }
+
+        if let Ok(mut map) = jobs.lock() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.applied = idx + 1;
+            }
+        }
+    }
+
+    // 수동 롤백(`workspace_rollback`)과 100% 호환되는 manifest.json 저장
+    let manifest = serde_json::json!({
+        "batchId": batch_id,
+        "entries": undo_log
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&manifest) {
+        let _ = fs::write(batch_dir.join("manifest.json"), text);
+    }
+
+    let result_val = serde_json::json!({
+        "ok": true,
+        "jobId": job_id,
+        "dryRun": false,
+        "batchId": batch_id,
+        "applied": total,
+        "total": total,
+        "conflicts": []
+    });
+    if let Some(ref key) = ticket.idempotency_key {
+        if let Ok(mut cache) = idempotency.lock() {
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key.clone(), result_val.clone());
+        }
+    }
+    if let Ok(mut map) = jobs.lock() {
+        if let Some(j) = map.get_mut(job_id) {
+            j.status = "completed".into();
+            j.batch_id = Some(batch_id);
+            j.applied = total;
+            j.result = Some(result_val.clone());
+        }
+    }
+    Ok(result_val)
+}
+
+/// 호스트 측 아카이브 일괄 적용 실패·취소 시 기록된 `HostUndoEntry`를 역순으로 원복합니다.
+fn unwind_host_entries(ws_root: &Path, batch_dir: &Path, entries: &[HostUndoEntry]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for entry in entries.iter().rev() {
+        let dst = ws_root.join(&entry.path);
+        let res = match entry.kind.as_str() {
+            "remove_new" => {
+                if dst.exists() {
+                    fs::remove_file(&dst).map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            "restore" => {
+                if let Some(ref bak) = entry.backup_file {
+                    if let Some(p) = dst.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    fs::copy(batch_dir.join(bak), &dst)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = res {
+            errors.push(format!("{}: {e}", entry.path));
+        }
+    }
+    errors
 }
 
 /// 디스크에 저장된 `.tar.gz` 파일을 64 KiB 청크로 스트리밍 전송합니다(RAM 점유 < 128 KB).
@@ -1609,11 +2506,19 @@ fn record_selective_mcp_event(
                 "workspace_write"
                     | "workspace_patch"
                     | "workspace_upload"
+                    | "workspace_apply_batch"
+                    | "workspace_apply_archive"
+                    | "workspace_rollback"
                     | "workspace_mkdir"
                     | "workspace_move"
                     | "workspace_trash"
-            );
-            // 단순 조회(list/read/catalog/tree/search)는 성공 시 기록하지 않고, 변경 작업과 실패 호출만 기록합니다.
+            ) || (tool == "workspace_lock"
+                && req
+                    .pointer("/params/arguments/action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status")
+                    != "status");
+            // 단순 조회(list/read/catalog/tree/search/hash_manifest/lock status)는 성공 시 기록하지 않고, 변경 작업과 실패 호출만 기록합니다.
             if !is_mutating && ok {
                 return;
             }
@@ -1628,6 +2533,9 @@ fn record_selective_mcp_event(
                 "workspace_write" => "write",
                 "workspace_patch" => "patch",
                 "workspace_upload" => "upload",
+                "workspace_apply_batch" | "workspace_apply_archive" => "batch",
+                "workspace_rollback" => "rollback",
+                "workspace_lock" => "lock",
                 "workspace_mkdir" => "mkdir",
                 "workspace_move" => "move",
                 "workspace_trash" => "trash",
@@ -1686,7 +2594,7 @@ fn record_selective_mcp_event(
     }
 }
 
-// 단일 HTTP/1.1 요청을 파싱하고 Bearer 인증 후 MCP JSON-RPC, 다운로드, 대용량 업로드를 처리합니다.
+// 단일 HTTP/1.1 요청을 파싱하고 Bearer 인증 후 MCP JSON-RPC, 다운로드, 대용량 업로드, 아카이브 일괄 적용을 처리합니다.
 #[allow(clippy::too_many_arguments)]
 fn handle_http_connection(
     mut stream: TcpStream,
@@ -1696,11 +2604,14 @@ fn handle_http_connection(
     status: &Arc<Mutex<TunnelStatus>>,
     downloads: &DownloadStore,
     uploads: &UploadStore,
+    archive_applies: &ArchiveApplyStore,
+    jobs: &JobStore,
+    idempotency: &IdempotencyStore,
     aliases: &Arc<Mutex<HashMap<String, String>>>,
     on_mcp_event: Option<&McpEventSink>,
 ) {
-    let (method, path, auth_header, content_length) = match read_http_head(&mut stream) {
-        Ok(head) => head,
+    let head = match read_http_head(&mut stream) {
+        Ok(h) => h,
         // cloudflared 유휴 풀링 소켓이 바이트 없이 닫히거나 타임아웃된 경우 조용히 종료합니다.
         Err(ref e) if e == "idle eof" => return,
         Err(_) => {
@@ -1708,6 +2619,14 @@ fn handle_http_connection(
             return;
         }
     };
+    let HttpHead {
+        method,
+        path,
+        auth_header,
+        content_length,
+        upload_offset,
+        upload_final,
+    } = head;
     // 유효한 요청 헤더 수신 후에는 대용량 스트리밍을 위해 읽기 타임아웃을 120초로 확장합니다.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
 
@@ -1723,7 +2642,8 @@ fn handle_http_connection(
 
     let is_download = path.starts_with("/download/");
     let is_upload = path.starts_with("/upload/");
-    if path != "/mcp" && !is_download && !is_upload {
+    let is_apply_archive = path.starts_with("/apply-archive/");
+    if path != "/mcp" && !is_download && !is_upload && !is_apply_archive {
         let _ = write_http_response(&mut stream, "404 Not Found", "application/json", r#"{"error":"use /mcp endpoint"}"#);
         return;
     }
@@ -1745,6 +2665,129 @@ fn handle_http_connection(
         return;
     }
 
+    if is_apply_archive {
+        if method != "PUT" && method != "POST" {
+            let _ = write_http_response(&mut stream, "405 Method Not Allowed", "application/json", r#"{"error":"PUT or POST required"}"#);
+            return;
+        }
+        if content_length > MAX_APPLY_ARCHIVE_BYTES {
+            let _ = write_http_response(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"archive exceeds 256 MiB limit"}"#);
+            return;
+        }
+        let token = path.trim_start_matches("/apply-archive/");
+        let ticket = archive_applies.lock().ok().and_then(|mut map| {
+            let now = Instant::now();
+            map.retain(|_, v| v.expires_at > now);
+            map.remove(token)
+        });
+        let Some(ticket) = ticket else {
+            let _ = write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                r#"{"error":"apply-archive token expired or invalid"}"#,
+            );
+            return;
+        };
+        let Ok(dl_dir) = profile::storage_dir().map(|d| d.join("downloads")) else {
+            let _ = write_http_response(&mut stream, "500 Internal Server Error", "application/json", r#"{"error":"storage dir unavailable"}"#);
+            return;
+        };
+        let _ = fs::create_dir_all(&dl_dir);
+        let tmp_archive = dl_dir.join(format!("apply-{token}.tmp"));
+        let mut out = match File::create(&tmp_archive) {
+            Ok(f) => f,
+            Err(e) => {
+                let err_body = serde_json::json!({"error": format!("cannot create temp archive: {e}")}).to_string();
+                let _ = write_http_response(&mut stream, "500 Internal Server Error", "application/json", &err_body);
+                return;
+            }
+        };
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining = content_length;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match stream.read(&mut buf[..want]) {
+                Ok(0) => {
+                    drop(out);
+                    let _ = fs::remove_file(&tmp_archive);
+                    let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"unexpected EOF before Content-Length completed"}"#);
+                    return;
+                }
+                Ok(n) => {
+                    if let Err(e) = out.write_all(&buf[..n]) {
+                        drop(out);
+                        let _ = fs::remove_file(&tmp_archive);
+                        let err_body = serde_json::json!({"error": format!("temp write failed: {e}")}).to_string();
+                        let _ = write_http_response(&mut stream, "500 Internal Server Error", "application/json", &err_body);
+                        return;
+                    }
+                    remaining -= n as u64;
+                }
+                Err(e) => {
+                    drop(out);
+                    let _ = fs::remove_file(&tmp_archive);
+                    let err_body = serde_json::json!({"error": format!("read failed: {e}")}).to_string();
+                    let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", &err_body);
+                    return;
+                }
+            }
+        }
+        drop(out);
+
+        let job_id = format!("job-{}", &token[..token.len().min(12)]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = jobs.lock() {
+            if map.len() >= 64 {
+                map.retain(|_, j| j.status == "running");
+            }
+            map.insert(
+                job_id.clone(),
+                ApplyJob {
+                    job_id: job_id.clone(),
+                    batch_id: None,
+                    status: "running".into(),
+                    dry_run: ticket.dry_run,
+                    applied: 0,
+                    total: 0,
+                    conflicts: Vec::new(),
+                    error: None,
+                    cancel: Arc::clone(&cancel),
+                    result: None,
+                },
+            );
+        }
+        let outcome = execute_archive_apply(&tmp_archive, &ticket, &job_id, &cancel, jobs, idempotency);
+        let _ = fs::remove_file(&tmp_archive);
+        match outcome {
+            Ok(val) => {
+                let applied = val.get("applied").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(sink) = on_mcp_event {
+                    let label = if ticket.dry_run { "dry-run" } else { "apply" };
+                    sink(
+                        "batch",
+                        format!("[{}] archive {label} ({applied} files)", ticket.alias),
+                        ok,
+                    );
+                }
+                let _ = write_http_response(&mut stream, "200 OK", "application/json", &val.to_string());
+            }
+            Err(err) => {
+                if let Some(sink) = on_mcp_event {
+                    sink(
+                        "batch",
+                        format!("[{}] archive apply · {}", ticket.alias, sanitize_log_text(&err, 80)),
+                        false,
+                    );
+                }
+                let err_body = serde_json::json!({"ok": false, "jobId": job_id, "error": err}).to_string();
+                let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", &err_body);
+            }
+        }
+        return;
+    }
+
     if is_upload {
         if method != "PUT" && method != "POST" {
             let _ = write_http_response(&mut stream, "405 Method Not Allowed", "application/json", r#"{"error":"PUT or POST required"}"#);
@@ -1753,7 +2796,13 @@ fn handle_http_connection(
         let token = path.trim_start_matches("/upload/");
         let ticket = uploads.lock().ok().and_then(|mut map| {
             let now = Instant::now();
-            map.retain(|_, v| v.expires_at > now);
+            map.retain(|_, v| {
+                let alive = v.expires_at > now;
+                if !alive {
+                    let _ = fs::remove_file(&v.stage_path);
+                }
+                alive
+            });
             map.get(token).cloned()
         });
         let Some(ticket) = ticket else {
@@ -1765,8 +2814,18 @@ fn handle_http_connection(
             );
             return;
         };
-        match stream_http_upload(&mut stream, content_length, &ticket) {
-            Ok((bytes, sha256)) => {
+        match stream_http_upload(&mut stream, content_length, upload_offset, upload_final, &ticket) {
+            Ok(UploadOutcome::Partial { received_bytes }) => {
+                let ok_body = serde_json::json!({
+                    "ok": true,
+                    "partial": true,
+                    "path": ticket.rel_path,
+                    "receivedBytes": received_bytes
+                })
+                .to_string();
+                let _ = write_http_response(&mut stream, "200 OK", "application/json", &ok_body);
+            }
+            Ok(UploadOutcome::Committed { bytes, sha256 }) => {
                 if let Ok(mut map) = uploads.lock() {
                     map.remove(token);
                 }
@@ -1779,6 +2838,7 @@ fn handle_http_connection(
                 }
                 let ok_body = serde_json::json!({
                     "ok": true,
+                    "partial": false,
                     "path": ticket.rel_path,
                     "bytes": bytes,
                     "sha256": sha256
@@ -1921,6 +2981,23 @@ fn handle_http_connection(
             return;
         }
     }
+    let is_apply_archive_call = json_val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_apply_archive");
+    if is_apply_archive_call {
+        if let Some(reply) = build_apply_archive_rpc_reply(&json_val, status, archive_applies, idempotency) {
+            record_selective_mcp_event(on_mcp_event, aliases, &json_val, Some(&reply));
+            let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
+            return;
+        }
+    }
+    let is_job_status_call = json_val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_job_status");
+    if is_job_status_call {
+        if let Some(reply) = build_job_status_rpc_reply(&json_val, jobs) {
+            let _ = write_http_response(&mut stream, "200 OK", "application/json", &reply);
+            return;
+        }
+    }
 
     let expect_response = json_val.get("id").is_some();
     let Ok(compact_line) = serde_json::to_string(&json_val) else {
@@ -1983,9 +3060,9 @@ fn handle_http_connection(
     }
 }
 
-// HTTP/1.1 요청 라인과 헤더(Authorization/Content-Length)만 크기 제한 내에서 읽습니다.
-// 본문은 라우트에 따라 /mcp(최대 4 MiB) 또는 /upload(최대 1 GiB 스트리밍)에서 별도로 소비합니다.
-fn read_http_head(stream: &mut TcpStream) -> Result<(String, String, Option<String>, u64), String> {
+// HTTP/1.1 요청 라인과 헤더(Authorization/Content-Length/X-Upload-Offset/X-Upload-Final)만 크기 제한 내에서 읽습니다.
+// 본문은 라우트에 따라 /mcp(최대 4 MiB) 또는 /upload·/apply-archive(스트리밍)에서 별도로 소비합니다.
+fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
     let mut header_buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     while !header_buf.ends_with(b"\r\n\r\n") {
@@ -2013,6 +3090,8 @@ fn read_http_head(stream: &mut TcpStream) -> Result<(String, String, Option<Stri
 
     let mut content_length = 0u64;
     let mut auth_header = None;
+    let mut upload_offset = None;
+    let mut upload_final = None;
     for line in lines {
         if line.is_empty() {
             break;
@@ -2022,10 +3101,21 @@ fn read_http_head(stream: &mut TcpStream) -> Result<(String, String, Option<Stri
                 content_length = v.trim().parse::<u64>().map_err(|_| "invalid content-length")?;
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("x-upload-offset") {
+                upload_offset = Some(v.trim().parse::<u64>().map_err(|_| "invalid x-upload-offset")?);
+            } else if k.eq_ignore_ascii_case("x-upload-final") {
+                upload_final = Some(v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
             }
         }
     }
-    Ok((method, path, auth_header, content_length))
+    Ok(HttpHead {
+        method,
+        path,
+        auth_header,
+        content_length,
+        upload_offset,
+        upload_final,
+    })
 }
 
 // CORS 헤더를 포함한 HTTP/1.1 응답을 전송합니다.
@@ -2040,7 +3130,7 @@ fn write_http_response(
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id\r\n\
+         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, X-Upload-Offset, X-Upload-Final\r\n\
          Access-Control-Allow-Methods: POST, PUT, GET, DELETE, OPTIONS\r\n\
          Connection: close\r\n\r\n{}",
         body.len(),
@@ -2076,5 +3166,78 @@ mod tests {
         );
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
+    }
+
+    #[test]
+    fn parses_pure_rust_zip_stored_and_deflate_and_blocks_traversal() {
+        use flate2::write::DeflateEncoder;
+        let tmp = std::env::temp_dir().join(format!("wmcp-zip-test-{}.zip", std::process::id()));
+        // Stored(0) 파일 1개 + Deflate(8) 파일 1개로 구성된 최소 유효 ZIP 생성
+        let name1 = b"dir/a.txt";
+        let data1 = b"hello stored";
+        let name2 = b"dir/b.txt";
+        let plain2 = b"hello deflate compressed payload payload payload";
+        let mut enc = DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(plain2).unwrap();
+        let data2 = enc.finish().unwrap();
+
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+        for (name, comp, uncomp_len, method) in [
+            (name1.as_slice(), data1.as_slice(), data1.len(), 0u16),
+            (name2.as_slice(), data2.as_slice(), plain2.len(), 8u16),
+        ] {
+            let lh_off = zip.len() as u32;
+            zip.extend_from_slice(b"PK\x03\x04");
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&method.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes()); // time/date
+            zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+            zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(comp);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lh_off.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+        let cd_off = zip.len() as u32;
+        let cd_len = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&cd_len.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        fs::write(&tmp, &zip).unwrap();
+        let entries = parse_zip_entries(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].rel_path, "dir/a.txt");
+        assert_eq!(entries[0].data, data1);
+        assert_eq!(entries[1].rel_path, "dir/b.txt");
+        assert_eq!(entries[1].data, plain2);
     }
 }

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use workspace_mcp::host::profile_store::{self as profile, Mode};
 
 #[cfg(windows)]
+use std::os::windows::fs::MetadataExt as _;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
@@ -1086,12 +1088,12 @@ fn build_disk_archive(
     let target_root = if clean_rel.is_empty() {
         ws.path.clone()
     } else {
-        ws.path.join(clean_rel)
+        resolve_confined_host_path(&ws.path, clean_rel)?
     };
     if selected_paths.is_none() {
         let meta = fs::symlink_metadata(&target_root)
             .map_err(|e| format!("cannot access archive target: {e}"))?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !meta.is_dir() || is_host_reparse_or_link(&meta) {
             return Err("archive target must be a real directory".into());
         }
     }
@@ -1212,6 +1214,67 @@ fn build_disk_archive(
     })
 }
 
+/// Windows NTFS 정션·리파스 포인트와 Unix 심볼릭 링크를 모두 판별합니다.
+fn is_host_reparse_or_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// 호스트 경로를 워크스페이스 루트 내부로 엄격히 가둡니다.
+/// `rel_path`의 모든 중간 디렉터리·최종 컴포넌트를 한 단계씩 검사해
+/// 심볼릭 링크·정션(`FILE_ATTRIBUTE_REPARSE_POINT`) 경유 및 경로 탈출을 차단합니다.
+fn resolve_confined_host_path(ws_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let clean = rel_path.trim().trim_matches('/');
+    if clean.is_empty() || clean.len() > 4095 {
+        return Err("invalid relative path".into());
+    }
+    let root_meta = fs::symlink_metadata(ws_root)
+        .map_err(|e| format!("cannot inspect workspace root: {e}"))?;
+    if !root_meta.is_dir() || is_host_reparse_or_link(&root_meta) {
+        return Err("workspace root is not a real directory".into());
+    }
+    let mut cur = ws_root.to_path_buf();
+    let comps: Vec<&str> = clean.split('/').collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        if !is_safe_archive_component(comp) {
+            return Err(format!("unsafe path component '{comp}' in '{rel_path}'"));
+        }
+        cur.push(comp);
+        let is_last = idx + 1 == comps.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if is_host_reparse_or_link(&m) {
+                    return Err(format!(
+                        "path '{rel_path}' traverses or targets a symlink/junction (blocked)"
+                    ));
+                }
+                if !is_last && !m.is_dir() {
+                    return Err(format!("parent component '{comp}' is not a directory"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // 아직 생성되지 않은 하위 경로는 나머지 컴포넌트의 이름 안전성만 계속 검증합니다.
+                for rest in &comps[idx + 1..] {
+                    if !is_safe_archive_component(rest) {
+                        return Err(format!("unsafe path component '{rest}' in '{rel_path}'"));
+                    }
+                    cur.push(rest);
+                }
+                break;
+            }
+            Err(e) => return Err(format!("cannot inspect '{rel_path}': {e}")),
+        }
+    }
+    Ok(cur)
+}
+
 fn is_safe_archive_component(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -1223,7 +1286,7 @@ fn is_safe_archive_component(name: &str) -> bool {
         && !name.contains('\0')
 }
 
-/// 명시적으로 선별된 상대 경로(`paths`) 목록만 검증하여 POSIX ustar 스트림에 기록합니다.
+/// 명시적으로 선별된 상대 경로(`paths`) 목록만 중간 정션/심볼릭 링크 차단 후 POSIX ustar 스트림에 기록합니다.
 fn write_selected_disk_archive(
     ws_root: &Path,
     paths: &[String],
@@ -1237,13 +1300,10 @@ fn write_selected_disk_archive(
     }
     for raw in paths {
         let rel = raw.trim().trim_matches('/');
-        if rel.is_empty() || !rel.split('/').all(is_safe_archive_component) {
-            return Err(format!("invalid path in paths: '{raw}'"));
-        }
-        let full = ws_root.join(rel);
+        let full = resolve_confined_host_path(ws_root, rel)?;
         let meta = fs::symlink_metadata(&full)
             .map_err(|e| format!("cannot access '{rel}': {e}"))?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if !meta.is_file() || is_host_reparse_or_link(&meta) {
             return Err(format!("'{rel}' must be a regular file"));
         }
         write_ustar_file_stream(&full, rel, meta.len(), out, buf, files, raw_bytes)?;
@@ -1364,7 +1424,7 @@ fn walk_disk_archive(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_host_reparse_or_link(&meta) {
             continue;
         }
         let rel = if prefix.is_empty() {
@@ -1380,63 +1440,7 @@ fn walk_disk_archive(
             }
             walk_disk_archive(&path, &rel, depth + 1, include_ignored, out, buf, files, raw_bytes)?;
         } else if meta.is_file() {
-            let len = meta.len();
-            if *files >= MAX_DISK_ARCHIVE_FILES || *raw_bytes + len > MAX_DISK_ARCHIVE_RAW_BYTES {
-                return Err("archive exceeds 1 GiB or 10,000 files limit; narrow 'path'".into());
-            }
-            let (tar_prefix, tar_name) = if rel.len() <= 100 {
-                ("", rel.as_str())
-            } else if let Some((p, n)) = rel.rsplit_once('/') {
-                if p.len() <= 155 && n.len() <= 100 {
-                    (p, n)
-                } else {
-                    continue;
-                }
-            } else {
-                continue;
-            };
-            let mut header = [0u8; 512];
-            header[..tar_name.len()].copy_from_slice(tar_name.as_bytes());
-            header[100..108].copy_from_slice(b"0000644\0");
-            header[108..116].copy_from_slice(b"0000000\0");
-            header[116..124].copy_from_slice(b"0000000\0");
-            let size_str = format!("{len:011o}\0");
-            header[124..136].copy_from_slice(size_str.as_bytes());
-            header[136..148].copy_from_slice(b"00000000000\0");
-            header[148..156].copy_from_slice(b"        ");
-            header[156] = b'0';
-            header[257..263].copy_from_slice(b"ustar\0");
-            header[263..265].copy_from_slice(b"00");
-            if !tar_prefix.is_empty() {
-                header[345..345 + tar_prefix.len()].copy_from_slice(tar_prefix.as_bytes());
-            }
-            let chk: u32 = header.iter().map(|&b| b as u32).sum();
-            let chk_str = format!("{chk:06o}\0 ");
-            header[148..156].copy_from_slice(chk_str.as_bytes());
-            out.write_all(&header)
-                .map_err(|e| format!("tar header write error: {e}"))?;
-
-            let mut f = File::open(&path).map_err(|e| format!("cannot open file: {e}"))?;
-            let mut remaining = len;
-            while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
-                let n = f
-                    .read(&mut buf[..want])
-                    .map_err(|e| format!("cannot read file: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n])
-                    .map_err(|e| format!("tar body write error: {e}"))?;
-                remaining -= n as u64;
-            }
-            let pad = ((512 - (len % 512)) % 512) as usize;
-            if pad > 0 {
-                out.write_all(&vec![0u8; pad])
-                    .map_err(|e| format!("tar padding error: {e}"))?;
-            }
-            *files += 1;
-            *raw_bytes += len;
+            write_ustar_file_stream(&path, &rel, meta.len(), out, buf, files, raw_bytes)?;
         }
     }
     Ok(())
@@ -1495,7 +1499,7 @@ fn build_url_archive_rpc_reply(
     serde_json::to_string(&outcome).ok()
 }
 
-/// `downloads/` 폴더에서 수정 시각이 10분(`DOWNLOAD_TTL_SECS`) 지난 `.tar.gz` 파일을 정리합니다.
+/// `downloads/` 폴더에서 수정 시각이 10분(`DOWNLOAD_TTL_SECS`) 지난 `.tar.gz` 및 임시 스테이징(`.tmp`) 파일을 정리합니다.
 fn cleanup_stale_downloads(dl_dir: &Path) {
     let Ok(entries) = fs::read_dir(dl_dir) else {
         return;
@@ -1503,7 +1507,8 @@ fn cleanup_stale_downloads(dl_dir: &Path) {
     let ttl = Duration::from_secs(DOWNLOAD_TTL_SECS);
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("gz") {
+        let ext = path.extension().and_then(|e| e.to_str());
+        if !matches!(ext, Some("gz") | Some("tmp")) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -1589,11 +1594,11 @@ fn build_url_upload_rpc_reply(
         if ws.mode != Mode::Rw {
             return Err("The selected workspace is read-only.".into());
         }
-        let dst = ws.path.join(rel_path);
+        let dst = resolve_confined_host_path(&ws.path, rel_path)?;
         let parent = dst.parent().ok_or_else(|| "invalid parent directory".to_owned())?;
         let pmeta = fs::symlink_metadata(parent)
             .map_err(|e| format!("destination parent directory does not exist: {e}"))?;
-        if !pmeta.is_dir() || pmeta.file_type().is_symlink() {
+        if !pmeta.is_dir() || is_host_reparse_or_link(&pmeta) {
             return Err("destination parent must be a real directory".into());
         }
         if !replace && dst.exists() {
@@ -1601,14 +1606,18 @@ fn build_url_upload_rpc_reply(
         }
         if replace {
             if let Ok(m) = fs::symlink_metadata(&dst) {
-                if !m.is_file() || m.file_type().is_symlink() {
+                if !m.is_file() || is_host_reparse_or_link(&m) {
                     return Err("cannot replace non-regular file or symlink".into());
                 }
             }
         }
         check_host_expected_sha256(&dst, rel_path, expected_sha256.as_deref())?;
         let token = profile::new_id()?;
-        let stage_path = parent.join(format!(".workspace-mcp-stage-{token}"));
+        // 청크 업로드 스테이징은 비공개 저장소 downloads/에 격리해 비정상 종료 시에도 워크스페이스에 임시 파일이 남지 않게 합니다.
+        let dl_dir = profile::storage_dir()?.join("downloads");
+        fs::create_dir_all(&dl_dir).map_err(|e| format!("cannot create downloads dir: {e}"))?;
+        cleanup_stale_downloads(&dl_dir);
+        let stage_path = dl_dir.join(format!("stage-{token}.tmp"));
         if let Ok(mut map) = uploads.lock() {
             let now = Instant::now();
             map.retain(|_, v| {
@@ -1703,10 +1712,10 @@ fn stream_http_upload(
     {
         return Err("workspace write access was revoked".into());
     }
-    let dst = ticket.workspace_path.join(&ticket.rel_path);
+    let dst = resolve_confined_host_path(&ticket.workspace_path, &ticket.rel_path)?;
     let parent = dst.parent().ok_or_else(|| "invalid destination parent".to_owned())?;
     let pmeta = fs::symlink_metadata(parent).map_err(|e| format!("parent missing: {e}"))?;
-    if !pmeta.is_dir() || pmeta.file_type().is_symlink() {
+    if !pmeta.is_dir() || is_host_reparse_or_link(&pmeta) {
         return Err("destination parent is not a real directory".into());
     }
     if !ticket.replace && dst.exists() {
@@ -1797,7 +1806,7 @@ fn stream_http_upload(
 
     if ticket.replace {
         if let Ok(m) = fs::symlink_metadata(&dst) {
-            if !m.is_file() || m.file_type().is_symlink() {
+            if !m.is_file() || is_host_reparse_or_link(&m) {
                 let _ = fs::remove_file(stage_path);
                 return Err("refusing to replace non-regular target".into());
             }
@@ -1807,9 +1816,16 @@ fn stream_http_upload(
         let _ = fs::remove_file(stage_path);
         return Err("destination already exists".into());
     }
-    if let Err(e) = fs::rename(stage_path, &dst) {
+    // 비공개 저장소(downloads/)와 워크스페이스가 다른 드라이브일 수 있으므로
+    // rename 실패 시 대상 폴더 내 일시 파일로 스트리밍 복사 후 원자적 rename합니다.
+    if fs::rename(stage_path, &dst).is_err() {
+        let local_tmp = parent.join(format!(".workspace-mcp-stage-{}", profile::new_id()?));
+        let copy_res = fs::copy(stage_path, &local_tmp).and_then(|_| fs::rename(&local_tmp, &dst));
+        let _ = fs::remove_file(&local_tmp);
         let _ = fs::remove_file(stage_path);
-        return Err(format!("atomic commit failed: {e}"));
+        if let Err(e) = copy_res {
+            return Err(format!("atomic commit failed: {e}"));
+        }
     }
     Ok(UploadOutcome::Committed {
         bytes: total_len,
@@ -2030,54 +2046,78 @@ struct ArchiveEntry {
     data: Vec<u8>,
 }
 
-/// 외부 크레이트 없이 순수 Rust로 `.zip`(Stored=0, Deflate=8) 아카이브의 일반 파일 엔트리를 안전하게 파싱합니다.
-fn parse_zip_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
-    let bytes = fs::read(archive_path).map_err(|e| format!("cannot read zip archive: {e}"))?;
-    if bytes.len() < 22 {
+/// `.zip` Central Directory에서 파싱한 단일 파일 인덱스 메타데이터입니다(전체 파일을 RAM에 올리지 않음).
+struct ZipEntryMeta {
+    rel_path: String,
+    method: u16,
+    comp_size: u64,
+    uncomp_size: u64,
+    local_offset: u64,
+}
+
+/// `File + Seek` 기반으로 `.zip` 파일 끝(EOCD)과 Central Directory만 읽어 파일 인덱스를 추출합니다.
+/// 256 MiB ZIP 파일 전체를 RAM에 올리지 않고 엔트리별 스트리밍 추출이 가능합니다.
+fn parse_zip_index(file: &mut File) -> Result<(Vec<ZipEntryMeta>, u64), String> {
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat zip archive: {e}"))?
+        .len();
+    if file_len < 22 {
         return Err("invalid zip archive (too small)".into());
     }
-    // End of Central Directory (0x06054b50) 탐색 (최대 64 KiB 코멘트 범위 내)
-    let search_start = bytes.len().saturating_sub(65_557);
-    let mut eocd_pos = None;
-    for pos in (search_start..=bytes.len() - 22).rev() {
-        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
-            eocd_pos = Some(pos);
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|e| format!("zip seek eocd failed: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("zip read eocd failed: {e}"))?;
+
+    let mut eocd_rel = None;
+    for pos in (0..=tail.len() - 22).rev() {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            eocd_rel = Some(pos);
             break;
         }
     }
-    let eocd = eocd_pos.ok_or_else(|| "invalid zip: EOCD signature not found".to_owned())?;
-    let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
-    let cd_size = u32::from_le_bytes([bytes[eocd + 12], bytes[eocd + 13], bytes[eocd + 14], bytes[eocd + 15]]) as usize;
-    let cd_offset = u32::from_le_bytes([bytes[eocd + 16], bytes[eocd + 17], bytes[eocd + 18], bytes[eocd + 19]]) as usize;
-    if cd_offset.saturating_add(cd_size) > bytes.len() {
+    let eocd = eocd_rel.ok_or_else(|| "invalid zip: EOCD signature not found".to_owned())?;
+    let total_entries = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([tail[eocd + 12], tail[eocd + 13], tail[eocd + 14], tail[eocd + 15]]) as u64;
+    let cd_offset = u32::from_le_bytes([tail[eocd + 16], tail[eocd + 17], tail[eocd + 18], tail[eocd + 19]]) as u64;
+    if cd_offset.saturating_add(cd_size) > file_len || cd_size > 32 * 1024 * 1024 {
         return Err("invalid zip: central directory out of bounds".into());
     }
 
-    let mut entries = Vec::new();
+    file.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("zip seek central directory failed: {e}"))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)
+        .map_err(|e| format!("zip read central directory failed: {e}"))?;
+
+    let mut metas = Vec::new();
     let mut total_raw = 0u64;
-    let mut cursor = cd_offset;
+    let mut cursor = 0usize;
     for _ in 0..total_entries {
-        if cursor + 46 > bytes.len() || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+        if cursor + 46 > cd.len() || &cd[cursor..cursor + 4] != b"PK\x01\x02" {
             return Err("invalid zip: malformed central directory entry".into());
         }
-        let method = u16::from_le_bytes([bytes[cursor + 10], bytes[cursor + 11]]);
-        let comp_size = u32::from_le_bytes([bytes[cursor + 20], bytes[cursor + 21], bytes[cursor + 22], bytes[cursor + 23]]) as usize;
-        let uncomp_size = u32::from_le_bytes([bytes[cursor + 24], bytes[cursor + 25], bytes[cursor + 26], bytes[cursor + 27]]) as u64;
-        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
-        let ext_attr = u32::from_le_bytes([bytes[cursor + 38], bytes[cursor + 39], bytes[cursor + 40], bytes[cursor + 41]]);
-        let local_offset = u32::from_le_bytes([bytes[cursor + 42], bytes[cursor + 43], bytes[cursor + 44], bytes[cursor + 45]]) as usize;
+        let method = u16::from_le_bytes([cd[cursor + 10], cd[cursor + 11]]);
+        let comp_size = u32::from_le_bytes([cd[cursor + 20], cd[cursor + 21], cd[cursor + 22], cd[cursor + 23]]) as u64;
+        let uncomp_size = u32::from_le_bytes([cd[cursor + 24], cd[cursor + 25], cd[cursor + 26], cd[cursor + 27]]) as u64;
+        let name_len = u16::from_le_bytes([cd[cursor + 28], cd[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[cursor + 30], cd[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[cursor + 32], cd[cursor + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([cd[cursor + 38], cd[cursor + 39], cd[cursor + 40], cd[cursor + 41]]);
+        let local_offset = u32::from_le_bytes([cd[cursor + 42], cd[cursor + 43], cd[cursor + 44], cd[cursor + 45]]) as u64;
         let name_start = cursor + 46;
         let name_end = name_start + name_len;
-        if name_end + extra_len + comment_len > bytes.len() {
+        if name_end + extra_len + comment_len > cd.len() {
             return Err("invalid zip: central directory name out of bounds".into());
         }
-        let raw_name = std::str::from_utf8(&bytes[name_start..name_end])
+        let raw_name = std::str::from_utf8(&cd[name_start..name_end])
             .map_err(|_| "invalid zip: non-UTF-8 entry name".to_owned())?;
         cursor = name_end + extra_len + comment_len;
 
-        // 디렉터리 엔트리는 건너뜁니다.
         if raw_name.ends_with('/') {
             continue;
         }
@@ -2090,41 +2130,88 @@ fn parse_zip_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
         if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
             return Err(format!("unsafe path in zip archive: '{raw_name}'"));
         }
-        if entries.len() >= MAX_APPLY_ARCHIVE_FILES || total_raw.saturating_add(uncomp_size) > MAX_APPLY_ARCHIVE_RAW_BYTES {
+        if metas.len() >= MAX_APPLY_ARCHIVE_FILES || total_raw.saturating_add(uncomp_size) > MAX_APPLY_ARCHIVE_RAW_BYTES {
             return Err("archive exceeds 5,000 files or 512 MiB extracted limit".into());
         }
-        if local_offset + 30 > bytes.len() || &bytes[local_offset..local_offset + 4] != b"PK\x03\x04" {
-            return Err("invalid zip: malformed local file header".into());
+        if local_offset.saturating_add(30) > file_len {
+            return Err("invalid zip: local header offset out of bounds".into());
         }
-        let lh_name_len = u16::from_le_bytes([bytes[local_offset + 26], bytes[local_offset + 27]]) as usize;
-        let lh_extra_len = u16::from_le_bytes([bytes[local_offset + 28], bytes[local_offset + 29]]) as usize;
-        let data_start = local_offset + 30 + lh_name_len + lh_extra_len;
-        let data_end = data_start.saturating_add(comp_size);
-        if data_end > bytes.len() {
-            return Err("invalid zip: compressed data out of bounds".into());
-        }
-        let comp_slice = &bytes[data_start..data_end];
-        let mut data = Vec::with_capacity((uncomp_size as usize).min(4 * 1024 * 1024));
-        match method {
-            0 => data.extend_from_slice(comp_slice),
-            8 => {
-                let mut dec = DeflateDecoder::new(comp_slice);
-                (&mut dec)
-                    .take(MAX_APPLY_ARCHIVE_RAW_BYTES - total_raw + 1)
-                    .read_to_end(&mut data)
-                    .map_err(|e| format!("zip deflate error on '{norm}': {e}"))?;
+        total_raw += uncomp_size;
+        metas.push(ZipEntryMeta {
+            rel_path: norm,
+            method,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+    }
+    Ok((metas, total_raw))
+}
+
+/// `.zip` 파일에서 단일 `ZipEntryMeta`의 로컬 헤더를 확인하고 해당 파일 바이트만 압축 해제합니다.
+fn read_zip_entry_bytes(file: &mut File, meta: &ZipEntryMeta, remaining_budget: u64) -> Result<Vec<u8>, String> {
+    file.seek(SeekFrom::Start(meta.local_offset))
+        .map_err(|e| format!("zip seek local header failed: {e}"))?;
+    let mut lh = [0u8; 30];
+    file.read_exact(&mut lh)
+        .map_err(|e| format!("zip read local header failed: {e}"))?;
+    if &lh[0..4] != b"PK\x03\x04" {
+        return Err("invalid zip: malformed local file header".into());
+    }
+    let lh_name_len = u16::from_le_bytes([lh[26], lh[27]]) as u64;
+    let lh_extra_len = u16::from_le_bytes([lh[28], lh[29]]) as u64;
+    let data_start = meta.local_offset + 30 + lh_name_len + lh_extra_len;
+    file.seek(SeekFrom::Start(data_start))
+        .map_err(|e| format!("zip seek entry data failed: {e}"))?;
+    let mut data = Vec::with_capacity((meta.uncomp_size as usize).min(4 * 1024 * 1024));
+    match meta.method {
+        0 => {
+            if meta.comp_size > remaining_budget {
+                return Err("archive exceeds 512 MiB extracted limit".into());
             }
-            other => {
-                return Err(format!(
-                    "unsupported zip compression method {other} on '{norm}' (only Stored=0 and Deflate=8 supported)"
-                ));
+            let mut limited = file.take(meta.comp_size);
+            limited
+                .read_to_end(&mut data)
+                .map_err(|e| format!("zip stored read error on '{}': {e}", meta.rel_path))?;
+            if data.len() as u64 != meta.comp_size {
+                return Err("invalid zip: truncated stored entry".into());
             }
         }
-        if total_raw.saturating_add(data.len() as u64) > MAX_APPLY_ARCHIVE_RAW_BYTES {
-            return Err("archive exceeds 512 MiB extracted limit".into());
+        8 => {
+            let limited = file.take(meta.comp_size);
+            let mut dec = DeflateDecoder::new(limited);
+            (&mut dec)
+                .take(remaining_budget.saturating_add(1))
+                .read_to_end(&mut data)
+                .map_err(|e| format!("zip deflate error on '{}': {e}", meta.rel_path))?;
+            if data.len() as u64 > remaining_budget {
+                return Err("archive exceeds 512 MiB extracted limit".into());
+            }
         }
-        total_raw += data.len() as u64;
-        entries.push(ArchiveEntry { rel_path: norm, data });
+        other => {
+            return Err(format!(
+                "unsupported zip compression method {other} on '{}' (only Stored=0 and Deflate=8 supported)",
+                meta.rel_path
+            ));
+        }
+    }
+    Ok(data)
+}
+
+/// 외부 크레이트 없이 순수 Rust로 `.zip`(Stored=0, Deflate=8) 아카이브의 일반 파일 엔트리를 파싱합니다(테스트·호환 래퍼).
+#[cfg(test)]
+fn parse_zip_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
+    let mut file = File::open(archive_path).map_err(|e| format!("cannot open zip archive: {e}"))?;
+    let (metas, _) = parse_zip_index(&mut file)?;
+    let mut entries = Vec::with_capacity(metas.len());
+    let mut used = 0u64;
+    for meta in &metas {
+        let data = read_zip_entry_bytes(&mut file, meta, MAX_APPLY_ARCHIVE_RAW_BYTES.saturating_sub(used))?;
+        used += data.len() as u64;
+        entries.push(ArchiveEntry {
+            rel_path: meta.rel_path.clone(),
+            data,
+        });
     }
     Ok(entries)
 }
@@ -2231,13 +2318,24 @@ fn execute_archive_apply_core(
     }
 
     let started = Instant::now();
-    let entries = if ticket.format == "zip" {
-        parse_zip_entries(archive_path)?
-    } else {
-        parse_tar_gz_entries(archive_path)?
-    };
-    let total = entries.len();
-    let total_bytes: u64 = entries.iter().map(|e| e.data.len() as u64).sum();
+    enum ArchiveSource {
+        Zip { file: File, metas: Vec<ZipEntryMeta> },
+        Tar { entries: Vec<ArchiveEntry> },
+    }
+    let (mut source, rel_paths, total_bytes): (ArchiveSource, Vec<String>, u64) =
+        if ticket.format == "zip" {
+            let mut f = File::open(archive_path)
+                .map_err(|e| format!("cannot open zip archive: {e}"))?;
+            let (metas, raw_sum) = parse_zip_index(&mut f)?;
+            let paths = metas.iter().map(|m| m.rel_path.clone()).collect();
+            (ArchiveSource::Zip { file: f, metas }, paths, raw_sum)
+        } else {
+            let entries = parse_tar_gz_entries(archive_path)?;
+            let raw_sum = entries.iter().map(|e| e.data.len() as u64).sum();
+            let paths = entries.iter().map(|e| e.rel_path.clone()).collect();
+            (ArchiveSource::Tar { entries }, paths, raw_sum)
+        };
+    let total = rel_paths.len();
     if let Ok(mut map) = jobs.lock() {
         if let Some(j) = map.get_mut(job_id) {
             j.phase = "preflight".into();
@@ -2246,21 +2344,26 @@ fn execute_archive_apply_core(
         }
     }
 
-    // 1단계: expected_hashes 및 기존 대상 안전성(심볼릭 링크·디렉터리 충돌) 사전 검사
+    // 1단계: 모든 중간 정션/심볼릭 링크 경유 차단 + expected_hashes 및 기존 대상 안전성 사전 검사
     let mut conflicts = Vec::new();
-    for entry in &entries {
-        let dst = ticket.workspace_path.join(&entry.rel_path);
+    for rel_path in &rel_paths {
+        let dst = match resolve_confined_host_path(&ticket.workspace_path, rel_path) {
+            Ok(p) => p,
+            Err(err) => {
+                conflicts.push(err);
+                continue;
+            }
+        };
         if let Ok(m) = fs::symlink_metadata(&dst) {
-            if m.file_type().is_symlink() || m.is_dir() {
+            if is_host_reparse_or_link(&m) || m.is_dir() {
                 conflicts.push(format!(
-                    "{}: target is a symlink or directory, refusing overwrite",
-                    entry.rel_path
+                    "{rel_path}: target is a symlink/junction or directory, refusing overwrite"
                 ));
                 continue;
             }
         }
-        if let Some(exp) = ticket.expected_hashes.get(&entry.rel_path) {
-            if let Err(err) = check_host_expected_sha256(&dst, &entry.rel_path, Some(exp.as_str())) {
+        if let Some(exp) = ticket.expected_hashes.get(rel_path) {
+            if let Err(err) = check_host_expected_sha256(&dst, rel_path, Some(exp.as_str())) {
                 conflicts.push(err);
             }
         }
@@ -2322,7 +2425,7 @@ fn execute_archive_apply_core(
     let mut undo_log: Vec<HostUndoEntry> = Vec::with_capacity(total);
     let mut applied_hashes: serde_json::Map<String, serde_json::Value> = serde_json::Map::with_capacity(total);
     let mut applied_bytes = 0u64;
-    for (idx, entry) in entries.iter().enumerate() {
+    for idx in 0..total {
         if cancel.load(Ordering::Acquire) {
             if let Ok(mut map) = jobs.lock() {
                 if let Some(j) = map.get_mut(job_id) {
@@ -2345,22 +2448,43 @@ fn execute_archive_apply_core(
             return Err(msg);
         }
 
-        let step_res: Result<String, String> = (|| {
-            let dst = ticket.workspace_path.join(&entry.rel_path);
+        let step_res: Result<(String, String, u64), String> = (|| {
+            let (rel_path, data): (String, Vec<u8>) = match &mut source {
+                ArchiveSource::Zip { file, metas } => {
+                    let meta = &metas[idx];
+                    let bytes = read_zip_entry_bytes(
+                        file,
+                        meta,
+                        MAX_APPLY_ARCHIVE_RAW_BYTES.saturating_sub(applied_bytes),
+                    )?;
+                    (meta.rel_path.clone(), bytes)
+                }
+                ArchiveSource::Tar { entries } => {
+                    let e = &entries[idx];
+                    (e.rel_path.clone(), e.data.clone())
+                }
+            };
+            // 쓰기 직전 중간 정션/심볼릭 링크 경유를 재검증합니다(TOCTOU 방어).
+            let dst = resolve_confined_host_path(&ticket.workspace_path, &rel_path)?;
             let parent = dst.parent().ok_or_else(|| "invalid parent".to_owned())?;
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed for '{}': {e}", entry.rel_path))?;
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed for '{rel_path}': {e}"))?;
+            // create_dir_all 이후에도 부모가 실제 디렉터리인지 재확인합니다.
+            let pmeta = fs::symlink_metadata(parent).map_err(|e| format!("parent stat failed: {e}"))?;
+            if !pmeta.is_dir() || is_host_reparse_or_link(&pmeta) {
+                return Err(format!("parent for '{rel_path}' is a symlink/junction"));
+            }
             let existed = dst.exists();
             let backup_file = if existed {
                 let bak_name = format!("{idx}.bak");
                 fs::copy(&dst, batch_dir.join(&bak_name))
-                    .map_err(|e| format!("backup failed for '{}': {e}", entry.rel_path))?;
+                    .map_err(|e| format!("backup failed for '{rel_path}': {e}"))?;
                 Some(bak_name)
             } else {
                 None
             };
             let stage = parent.join(format!(".workspace-mcp-stage-{job_id}-{idx}"));
             let mut f = File::create(&stage).map_err(|e| format!("stage create failed: {e}"))?;
-            f.write_all(&entry.data)
+            f.write_all(&data)
                 .map_err(|e| format!("stage write failed: {e}"))?;
             let _ = f.sync_data();
             drop(f);
@@ -2369,22 +2493,23 @@ fn execute_archive_apply_core(
             }
             if let Err(e) = fs::rename(&stage, &dst) {
                 let _ = fs::remove_file(&stage);
-                return Err(format!("commit failed for '{}': {e}", entry.rel_path));
+                return Err(format!("commit failed for '{rel_path}': {e}"));
             }
             undo_log.push(HostUndoEntry {
                 kind: if existed { "restore" } else { "remove_new" }.into(),
-                path: entry.rel_path.clone(),
+                path: rel_path.clone(),
                 from: None,
                 backup_file,
             });
-            let sha = bytes_to_hex(&Sha256::digest(&entry.data));
-            Ok(sha)
+            let sha = bytes_to_hex(&Sha256::digest(&data));
+            let written = data.len() as u64;
+            Ok((rel_path, sha, written))
         })();
 
         match step_res {
-            Ok(sha) => {
-                applied_bytes += entry.data.len() as u64;
-                applied_hashes.insert(entry.rel_path.clone(), serde_json::Value::String(sha));
+            Ok((rel_path, sha, written)) => {
+                applied_bytes += written;
+                applied_hashes.insert(rel_path, serde_json::Value::String(sha));
             }
             Err(err) => {
                 if let Ok(mut map) = jobs.lock() {
@@ -2429,7 +2554,13 @@ fn execute_archive_apply_core(
         }
         let mut mismatches = Vec::new();
         for (rel, exp) in &ticket.expected_post_hashes {
-            let dst = ticket.workspace_path.join(rel);
+            let dst = match resolve_confined_host_path(&ticket.workspace_path, rel) {
+                Ok(p) => p,
+                Err(err) => {
+                    mismatches.push(err);
+                    continue;
+                }
+            };
             if let Err(err) = check_host_expected_sha256(&dst, rel, Some(exp.as_str())) {
                 mismatches.push(err);
             }
@@ -3589,5 +3720,52 @@ mod tests {
         assert_eq!(r2["batchId"], r1["batchId"]);
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn host_path_confinement_blocks_intermediate_symlink_or_junction() {
+        let base = std::env::temp_dir().join(format!("wmcp-junc-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside_secret");
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+
+        let link_path = ws.join(".agents").join("skills");
+        #[cfg(windows)]
+        {
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    link_path.to_str().unwrap(),
+                    outside.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        }
+
+        // 중간 정션/심볼릭 링크를 경유하는 읽기·쓰기 경로 모두 차단되어야 합니다.
+        let err_read = resolve_confined_host_path(&ws, ".agents/skills/secret.txt").unwrap_err();
+        assert!(err_read.contains("symlink/junction"), "unexpected: {err_read}");
+        let err_write = resolve_confined_host_path(&ws, ".agents/skills/nested/pwn.txt").unwrap_err();
+        assert!(err_write.contains("symlink/junction"), "unexpected: {err_write}");
+
+        // 일반 내부 경로는 정상 통과해야 합니다.
+        assert!(resolve_confined_host_path(&ws, ".agents/normal.txt").is_ok());
+
+        // 정션 자체만 삭제한 뒤 임시 폴더 정리(Windows에서 remove_dir_all이 정션을 안전하게 제거)
+        #[cfg(windows)]
+        let _ = Command::new("cmd")
+            .args(["/C", "rmdir", link_path.to_str().unwrap()])
+            .output();
+        let _ = fs::remove_dir_all(&base);
     }
 }

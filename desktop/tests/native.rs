@@ -12,9 +12,16 @@ use desktop_workspace_mcp::workspace_manager::{Native, WorkspaceManager};
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let p = fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("wmcp-native-{}", profile::new_id().unwrap()));
+        #[cfg(windows)]
+        let parent = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        #[cfg(not(windows))]
+        let parent = std::env::temp_dir();
+        let raw = fs::canonicalize(&parent).unwrap_or(parent);
+        let base_str = raw.to_string_lossy();
+        let clean = PathBuf::from(base_str.strip_prefix(r"\\?\").unwrap_or(&base_str));
+        let p = clean.join(format!("wmcp-native-{}", profile::new_id().unwrap()));
         fs::create_dir(&p).unwrap();
         Fixture(p)
     }
@@ -50,15 +57,25 @@ fn private(cmd: &mut Command, home: &Path) {
 #[test]
 fn file_backed_native_flow() {
     if std::env::var_os("WMCP_PRIVATE_NATIVE_TEST_CHILD").is_none() {
-        let f = Fixture::new();
+        let store = Fixture::new();
+        // 공유 대상 폴더는 AppData(민감한 위치) 바깥인 .tools/.test 아래에 생성해 실제 보안 정책을 통과시킵니다.
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".tools")
+            .join(".test")
+            .join(format!("wmcp-native-ws-{}", profile::new_id().unwrap()));
+        fs::create_dir_all(&ws_root).unwrap();
+        let ws_guard = Fixture(ws_root.clone());
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        private(&mut cmd, &f.0);
-        cmd.env("WMCP_PRIVATE_NATIVE_TEST_CHILD", &f.0).args([
+        private(&mut cmd, &store.0);
+        cmd.env("WMCP_PRIVATE_NATIVE_TEST_CHILD", &ws_guard.0).args([
             "--exact",
             "file_backed_native_flow",
             "--nocapture",
         ]);
         let out = run_limited(cmd);
+        drop(ws_guard);
         assert!(
             out.status.success(),
             "{}\n{}",
@@ -100,8 +117,8 @@ fn file_backed_native_flow() {
     assert_eq!(saved.workspaces.len(), 2);
     assert!(!saved.enabled);
     assert_eq!(saved.workspaces[1].mode, Mode::Ro);
-    let restarted = Manager::new(Native);
-    assert_eq!(restarted.get_status().unwrap().applied[1].label, "참고 자료");
+    let restarted = WorkspaceManager::new(Native);
+    assert_eq!(restarted.get_status().unwrap().applied[1].label, "");
     restarted.enable_access(saved.revision).unwrap();
     assert!(profile::load().unwrap().enabled);
     assert_eq!(restarted.get_status().unwrap().runtime.phase, "armed");
@@ -126,8 +143,8 @@ fn file_backed_native_flow() {
     assert!(restarted.commit_apply(change).is_err());
     assert!(!profile::load().unwrap().enabled);
     assert_eq!(profile::load().unwrap().revision, 1);
-    restarted.remove(source).unwrap();
-    restarted.remove(notes).unwrap();
+    restarted.remove_folder(source).unwrap();
+    restarted.remove_folder(notes).unwrap();
     restarted
         .commit_apply(
             restarted

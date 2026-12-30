@@ -87,8 +87,8 @@ td { border-bottom: 1px solid var(--line-soft); padding-block: 13px }
 tbody tr:last-child td { border-bottom: 0 }
 .folder-name { display: flex; align-items: flex-start; gap: 7px; font-weight: 670; font-size: 14px; overflow-wrap: anywhere }
 .folder-name svg { color: #5279b2; margin-top: 2px; width: 16px }
-.path, .wid, .readonly-block code, .readonly-block small, .review-row code { display: block; font-family: var(--mono); overflow-wrap: anywhere; word-break: break-all; direction: ltr; unicode-bidi: isolate; white-space: pre-wrap }
-.path { margin-top: 3px; color: #4b617c; font-size: 11px }.wid { color: #64758d; font-size: 10px; margin-top: 2px }
+.path, .readonly-block code, .readonly-block small { display: block; font-family: var(--mono); overflow-wrap: anywhere; word-break: break-all; direction: ltr; unicode-bidi: isolate; white-space: pre-wrap }
+.path { margin-top: 3px; color: #4b617c; font-size: 11px }
 .assist { display: block; margin-top: 4px; font-size: 10px; color: var(--muted); overflow-wrap: anywhere }
 .badge { display: inline-flex; align-items: center; padding: 3px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; white-space: nowrap }
 .badge.rw { color: #106446; background: #e3f4eb }.badge.ro { color: #355b89; background: #e9f0fb }
@@ -100,22 +100,17 @@ tbody tr:last-child td { border-bottom: 0 }
 .empty { text-align: center; color: var(--muted); font-size: 13px; padding: 23px 14px }
 .empty-icon { display: grid; place-items: center; width: 36px; height: 36px; margin: 2px auto 7px; color: #5b7fb7; background: #eef4fd; border-radius: 11px }
 .empty strong, .empty small { display: block }.empty strong { color: #344c6c; font-size: 13px }.empty small { margin-top: 2px; font-size: 11px }
-.lower-grid { display: grid; grid-template-columns: 1.12fr .88fr; gap: 15px }
 .card { padding: 18px 21px }
 .card-actions { margin-top: 17px }
-.mount-list, .log-list, .review-list { list-style: none; margin: 0; padding: 0 }
-.mount-list { display: grid; gap: 7px; margin-top: 12px }
-.mount { display: flex; align-items: center; justify-content: space-between; gap: 8px; border: 1px solid var(--line-soft); border-radius: 7px; padding: 7px 9px; min-width: 0 }
-.mount strong { display: block; font-size: 12px; overflow-wrap: anywhere }.mount .wid { margin: 1px 0 0 }
-.muted-line { font-size: 12px; border: 1px dashed var(--line); border-radius: 7px; color: var(--muted); padding: 10px 12px }
-.banner, .message, .info-box, .readonly-block { border-radius: 8px; border: 1px solid #d5e2f5; padding: 10px 13px; color: #315487; background: #edf3fd; font-size: 12px; overflow-wrap: anywhere }
+.log-list { list-style: none; margin: 0; padding: 0 }
+.banner, .message, .readonly-block { border-radius: 8px; border: 1px solid #d5e2f5; padding: 10px 13px; color: #315487; background: #edf3fd; font-size: 12px; overflow-wrap: anywhere }
 .message, .banner { margin: 0 0 14px }
 .message.error, .banner.error, .inline-error { background: #fff1ef; color: #913340; border-color: #eac5c7 }
 .message.success { background: #edf7f1; color: #246346; border-color: #cbe4d4 }
 .steps { margin: 13px 0; padding-left: 21px; color: #445974; font-size: 13px }.steps li { padding: 1px 0 4px }
 .code-head { justify-content: space-between; gap: 8px; margin-top: 17px; color: #3b4f69; font-size: 12px }
 .code-box { font: 12px/1.6 var(--mono); background: #172a44; color: #e2edff; border-radius: 8px; padding: 15px 17px; margin: 7px 0; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-all; direction: ltr; unicode-bidi: isolate; user-select: text }
-.info-box { margin-top: 13px }.info-box p { margin-top: 3px }.help { color: var(--muted); font-size: 11px; margin: 4px 0 0 }
+.help { color: var(--muted); font-size: 11px; margin: 4px 0 0 }
 .log-row { padding: 11px 20px; display: grid; grid-template-columns: 155px minmax(0, 1fr); gap: 12px; border-top: 1px solid var(--line-soft); align-items: center; font-size: 13px }
 .log-row time { color: #5f728b; font: 11px var(--mono) }
 footer { padding: 4px 0 8px; color: #67788e; font-size: 11px; display: flex; gap: 5px; align-items: center }
@@ -130,15 +125,9 @@ dialog label small { color: var(--muted); font-weight: 450 }
 .field.mono { font-family: var(--mono) }
 .inline-error { border: 1px solid #eac5c7; border-radius: 6px; padding: 9px; margin-top: 12px; font-size: 12px; overflow-wrap: anywhere }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 17px }
-.review-count { margin: 12px 0 5px; font-size: 12px; color: #455f82; font-weight: 680 }
-.review-list { max-height: 32vh; overflow-y: auto; border-block: 1px solid var(--line-soft) }
-.review-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 9px; padding: 7px 2px; font-size: 13px }
-.review-row + .review-row { border-top: 1px solid var(--line-soft) }.review-row strong { overflow-wrap: anywhere }.review-row code { color: #516884; font-size: 11px }
-.consent { display: flex; gap: 9px; align-items: flex-start; margin-top: 13px; padding: 10px; background: #fff5e5; border: 1px solid #f0d7b0; border-radius: 7px; font-size: 12px; color: #704b17 }
-.consent input { flex: none; margin: 3px 0 0; accent-color: var(--blue) }
 @media (min-width: 1450px) { .shell { grid-template-columns: 234px minmax(0, 1fr) }.side { padding-inline: 23px } }
-@media (max-width: 1099px) { .shell { grid-template-columns: 177px minmax(0, 1fr) }.side { padding-inline: 10px }.brand { font-size: 15px; gap: 7px }.brand-mark { width: 33px; height: 33px }.main { padding-inline: 17px }.lower-grid { grid-template-columns: 1fr 1fr }.card, .panel-head { padding-inline: 15px }.page-head .actions { gap: 5px }.btn { padding-inline: 10px }th, td { padding-inline: 10px } }
-@media (max-width: 850px) { .shell { grid-template-columns: 152px minmax(0, 1fr) }.brand { font-size: 13px }.brand small { font-size: 8px }.brand-mark { width: 29px; height: 32px }.nav-btn { font-size: 12px; gap: 8px }.side-foot { font-size: 10px }.main { padding: 16px 14px }.toolbar { margin-bottom: 18px }.lower-grid { grid-template-columns: 1fr; gap: 0 }.metrics { gap: 7px }.metric { padding: 11px 10px }.metric-label { font-size: 10px; gap: 4px }.metric strong { font-size: 17px }.change-bar, .page-head { align-items: flex-start; flex-wrap: wrap }.change-bar { padding-inline: 13px }.panel-head .subtle { font-size: 12px } }
+@media (max-width: 1099px) { .shell { grid-template-columns: 177px minmax(0, 1fr) }.side { padding-inline: 10px }.brand { font-size: 15px; gap: 7px }.brand-mark { width: 33px; height: 33px }.main { padding-inline: 17px }.card, .panel-head { padding-inline: 15px }.page-head .actions { gap: 5px }.btn { padding-inline: 10px }th, td { padding-inline: 10px } }
+@media (max-width: 850px) { .shell { grid-template-columns: 152px minmax(0, 1fr) }.brand { font-size: 13px }.brand small { font-size: 8px }.brand-mark { width: 29px; height: 32px }.nav-btn { font-size: 12px; gap: 8px }.side-foot { font-size: 10px }.main { padding: 16px 14px }.toolbar { margin-bottom: 18px }.metrics { gap: 7px }.metric { padding: 11px 10px }.metric-label { font-size: 10px; gap: 4px }.metric strong { font-size: 17px }.change-bar, .page-head { align-items: flex-start; flex-wrap: wrap }.change-bar { padding-inline: 13px }.panel-head .subtle { font-size: 12px } }
 @media (max-width: 670px) {
   .shell { display: block }.side { position: static; display: block; height: auto; padding: 13px 12px 9px }.brand { margin: 0 1px 10px; font-size: 14px }.brand-mark { width: 32px; height: 32px }.nav-label, .side-foot { display: none }.nav { display: flex; gap: 3px }.nav-btn { padding: 8px 4px; justify-content: center; gap: 5px; font-size: 12px }.nav-btn svg { width: 14px }.main { padding: 10px 12px }.toolbar { padding-bottom: 6px; margin-bottom: 14px }.page-head { margin-bottom: 13px }.page-head .subtle { font-size: 12px }.metrics { grid-template-columns: 1fr; gap: 0; margin-bottom: 13px; border: 1px solid var(--line); border-radius: 9px; overflow: hidden }.metric { border: 0; border-radius: 0; min-height: 0; display: grid; grid-template-columns: minmax(105px, .9fr) minmax(0, 1.4fr); gap: 0 6px; padding: 8px 10px; align-items: center }.metric + .metric { border-top: 1px solid var(--line-soft) }.metric strong { font-size: 15px; margin: 0 }.metric p { grid-column: 2; font-size: 10px }.metric-label { font-size: 11px }.state-dot { width: 7px; height: 7px; margin-bottom: 1px }
   .panel-head { align-items: flex-start; flex-wrap: wrap; padding: 13px 12px; gap: 6px }.card { padding: 14px 12px }.panel { margin-bottom: 12px }.table-wrap { overflow: visible }table, tbody { display: block }thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }

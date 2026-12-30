@@ -96,12 +96,12 @@
 
   let s = null, tState = null, lastSuccess = 0, readError = "", busy = "", busySince = 0, tunnelBusy = false;
   let epoch = 0, readToken = null, timer = null, editing = null, activeTab = "workspaces", logFilter = "all";
-  let rowsKey = null, mountsKey = null, logsKey = null;
+  let rowsKey = null, logsKey = null;
   const bridge = () => window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function"
     ? window.__TAURI__.core : null;
   const isFresh = () => !!s && !readError && Date.now() - lastSuccess < 16000;
   const available = () => !!bridge() && isFresh() && !busy;
-  const changesRuntime = () => ["apply_profile", "start_session", "stop_session"].includes(busy);
+  const changesRuntime = () => ["start_session", "stop_session"].includes(busy);
   function accessKind() {
     if (!isFresh() || changesRuntime()) return "unknown";
     if (s.runtime.phase === "running") return s.runtime.revision === s.revision && s.applied.length ? "active" : "unknown";
@@ -109,9 +109,8 @@
   }
   function allowReview(kind) {
     if (!available()) return false;
-    if (kind === "discard") return s.dirty || !!s.draftWarning;
+    if (kind === "discard") return !!s.draftWarning;
     if (s.draftWarning) return false;
-    if (kind === "apply") return s.dirty;
     return kind === "start" && !s.dirty && s.applied.some((r) => r.active !== false)
       && s.runtime.phase === "stopped" && !s.runtime.enabled;
   }
@@ -209,22 +208,6 @@
       if (restored && !restored.disabled) restored.focus({ preventScroll: true });
     }
   }
-  function renderMounts(kind) {
-    if (!$("mount-list")) return;
-    const key = JSON.stringify([I18n.activeLang(), kind, kind === "active" ? s.applied : [], s?.revision]);
-    if (mountsKey === key) return;
-    mountsKey = key;
-    const frag = document.createDocumentFragment();
-    if (kind === "active") {
-      for (const a of s.applied.filter((x) => x.active !== false)) {
-        const li = el("li", null, "mount"), details = el("div");
-        details.append(el("strong", names(a)), el("code", "/workspaces/" + visible(a.id), "wid"));
-        li.append(details, badges(a.mode)); frag.append(li);
-      }
-    } else frag.append(el("li", kind === "inactive" ? t("mount.none") : t("mount.unknown"), "muted-line"));
-    $("mount-list").replaceChildren(frag);
-    setText("mount-tag", kind === "active" ? t("mount.tagActive", { n: s.applied.length, rev: s.revision }) : (kind === "inactive" ? t("mount.tagNone") : t("badge.unknown")));
-  }
   function renderLog() {
     const mgr = safeEvents(s);
     const mcp = safeMcpEvents(s);
@@ -281,8 +264,8 @@
     $("refresh").disabled = !reaching || !!busy || !!readToken;
     $("add-folder").disabled = !gate || s.folders.length >= 8 || !!s.draftWarning;
     $("add-folder").title = s && s.folders.length >= 8 ? t("ws.addLimit") : t("ws.addTip");
-    $("apply").disabled = !allowReview("apply"); $("discard").disabled = !allowReview("discard");
-    $("change-bar").hidden = !(s && (s.dirty || s.draftWarning));
+    $("discard").disabled = !allowReview("discard");
+    $("change-bar").hidden = !(s && s.draftWarning);
     const canStart = allowReview("start");
     $("start-server").disabled = !canStart; $("start-server").hidden = !canStart;
     $("stop-server").disabled = !allowStop(); $("stop-server").hidden = canStart;
@@ -296,7 +279,6 @@
       : "";
     inline("health-warning", status);
     inline("draft-warning", s?.draftWarning ? t("err.draftWarn", { detail: errorMessage(s.draftWarning) }) : "");
-    setText("discard", s?.draftWarning ? t("ws.btnRestore") : t("ws.btnDiscard"));
 
     setText("draft-count", s && !s.draftWarning ? t("metric.folders", { n: s.folders.length }) : t("badge.unknown"));
     setText("draft-note", s && !s.draftWarning ? t("metric.rwRo", {
@@ -321,7 +303,7 @@
       : fresh ? t("conn.noExe") : t("conn.jsonWait"));
     $("copy-config").disabled = !cfg || !!busy;
     setText("config-note", t("conn.configNote"));
-    renderTunnel(); renderRows(); renderMounts(kind); renderLog(); syncDialogs();
+    renderTunnel(); renderRows(); renderLog(); syncDialogs();
   }
 
   function planNextRead(delay = 2500) {
@@ -376,7 +358,7 @@
     const f = s.folders.find((r) => r.id === id); if (!f) return;
     editing = { id, draftVersion: s.draftVersion, lastError: "" };
     setText("edit-path", visible(f.path)); setText("edit-id", "ID: " + visible(f.id));
-    $("alias").value = f.alias; $("label").value = f.label; $("access").value = f.mode;
+    $("alias").value = f.alias; $("access").value = f.mode;
     inline("folder-error"); syncDialogs();
     $("folder-dialog").showModal(); $("alias").focus();
   }
@@ -386,7 +368,7 @@
     if (editing) {
       const stale = s && editing.draftVersion !== s.draftVersion;
       $("save-folder").disabled = !editAllowed(); $("cancel-folder").disabled = !!busy;
-      for (const id of ["alias", "label", "access"]) $(id).disabled = !!busy || stale;
+      for (const id of ["alias", "access"]) $(id).disabled = !!busy || stale;
       inline("folder-error", stale ? t("err.stale") : editing.lastError || (!isFresh() ? t("err.stale") : ""));
     }
   }
@@ -398,17 +380,16 @@
   $("folder-form").addEventListener("input", () => { if (editing) { editing.lastError = ""; syncDialogs(); } });
   $("folder-form").addEventListener("submit", (e) => {
     e.preventDefault(); if (!editAllowed()) return;
-    const id = editing.id, alias = $("alias").value.trim(), label = $("label").value.trim(), mode = $("access").value;
+    const id = editing.id, alias = $("alias").value.trim(), mode = $("access").value;
     let problem = "";
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(alias) || alias.endsWith("-") || reserved.has(alias)) problem = t("val.alias");
     else if (s.folders.some((f) => f.id !== id && f.alias === alias)) problem = t("val.aliasDup");
-    else if ([...label].length > 60 || /[\p{Cc}\p{Cf}]/u.test(label)) problem = t("val.label");
     else if (!["rw", "ro"].includes(mode)) problem = t("val.mode");
     if (problem) { editing.lastError = problem; syncDialogs(); return; }
-    void perform("edit_folder", { id, alias, label, mode }, (_, next) => {
+    void perform("edit_folder", { id, alias, label: "", mode }, (_, next) => {
       const saved = next.folders.find((r) => r.id === id);
       closeEdit();
-      if (saved && saved.alias === alias && saved.label === label && saved.mode === mode)
+      if (saved && saved.alias === alias && saved.mode === mode)
         message(t("msg.editOk"), "success");
       else message(t("msg.editMismatch"), "error");
     }, (err) => { if (editing) { editing.lastError = err; syncDialogs(); } });
@@ -651,7 +632,7 @@
   $("lang-select").addEventListener("change", async () => {
     const nextPref = I18n.setPref($("lang-select").value);
     await syncLocaleWithBackend(nextPref);
-    rowsKey = null; mountsKey = null; logsKey = null;
+    rowsKey = null; logsKey = null;
     render();
     void readState();
   });
@@ -664,7 +645,7 @@
   setInterval(() => { if (!document.hidden && ((lastSuccess && !isFresh()) || busy)) render(); }, 2000);
 
   void syncLocaleWithBackend(I18n.getPref()).then(() => {
-    rowsKey = null; mountsKey = null; logsKey = null;
+    rowsKey = null; logsKey = null;
     render();
     if (bridge()) { void loadTunnelPrefs(); void readState(); }
   });

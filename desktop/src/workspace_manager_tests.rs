@@ -140,7 +140,7 @@ fn approved_revision_is_disabled_until_explicit_arm_and_stop_prevents_new_sessio
         (s.revision, s.runtime.phase, s.dirty),
         (1, "stopped", false)
     );
-    assert_eq!(s.applied[1].label, "참고 폴더");
+    assert_eq!(s.applied[1].label, "");
     assert!(m.enable_access(0).is_err());
     m.enable_access(1).unwrap();
     assert_eq!(m.get_status().unwrap().runtime.phase, "armed");
@@ -402,4 +402,26 @@ fn mcp_events_are_stored_separately_from_manager_events() {
     assert_eq!(s.mcp_events[0].kind, "write");
     assert_eq!(s.mcp_events[0].summary, "workspace_write (replace): file-104.txt");
     assert!(s.mcp_events[0].ok);
+}
+/// 폴더 추가 시 실제 폴더명 기반 별칭이 자동 생성되고,
+/// 폴더 수정 시 별칭·권한 외의 표시 이름(label) 변경은 차단(무시)되는지 검증합니다.
+#[test]
+fn folder_edit_ignores_custom_label_and_derives_alias_from_folder_name() {
+    let m = setup();
+    let sample = PathBuf::from(if cfg!(windows) {
+        r"C:\work\Godot-Projects"
+    } else {
+        "/work/Godot-Projects"
+    });
+    m.add_folders(vec![sample]).unwrap();
+    let s = m.get_status().unwrap();
+    assert_eq!(s.folders[0].alias, "godot-projects");
+    let id = s.folders[0].id.clone();
+
+    m.update_folder(id.clone(), "my-godot".into(), "커스텀표시이름".into(), Mode::Ro)
+        .unwrap();
+    let after = m.get_status().unwrap();
+    assert_eq!(after.folders[0].alias, "my-godot");
+    assert_eq!(after.folders[0].mode, Mode::Ro);
+    assert_eq!(after.folders[0].label, "");
 }

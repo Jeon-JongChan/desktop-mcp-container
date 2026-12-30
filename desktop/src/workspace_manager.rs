@@ -571,10 +571,7 @@ impl<B: Backend> WorkspaceManager<B> {
                 {
                     return Err(language::text("mgr.dup_folder").into());
                 }
-                let alias = (1..100)
-                    .map(|n| format!("folder-{n}"))
-                    .find(|a| !d.entries.iter().any(|r| &r.workspace.alias == a))
-                    .ok_or_else(|| language::text("mgr.no_alias"))?;
+                let alias = derive_alias_from_path(&path, &d.entries)?;
                 d.entries.push(Choice {
                     workspace: Workspace {
                         id: profile::new_id()?,
@@ -603,9 +600,11 @@ impl<B: Backend> WorkspaceManager<B> {
                 .iter_mut()
                 .find(|c| c.workspace.id == id)
                 .ok_or_else(stale_err)?;
+            // 별도 표시 이름(label) 수정은 차단하고 별칭(alias)과 권한(mode)만 관리합니다.
             c.workspace.alias = alias.clone();
             c.workspace.mode = mode;
-            c.label = label;
+            c.label.clear();
+            d.applied_labels.remove(&id);
             Ok(alias)
         })
     }
@@ -774,6 +773,50 @@ impl<B: Backend> WorkspaceManager<B> {
         );
         result
     }
+}
+
+/// 선택한 폴더의 실제 이름에서 MCP 별칭(`a-z0-9-`, 최대 32자)을 자동 생성합니다.
+/// 영문으로 시작하는 유효한 이름을 만들 수 없으면 `folder-N`으로 폴백하며, 중복 시 `-2`, `-3` 접미사를 붙입니다.
+fn derive_alias_from_path(path: &Path, existing: &[Choice]) -> Result<String> {
+    let raw_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw_name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let base = if trimmed.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        let cut: String = trimmed.chars().take(28).collect();
+        cut.trim_end_matches('-').to_owned()
+    } else {
+        String::new()
+    };
+    let taken = |cand: &str| existing.iter().any(|r| r.workspace.alias == cand);
+    if !base.is_empty() && profile::valid_alias(&base) && !taken(&base) {
+        return Ok(base);
+    }
+    if !base.is_empty() {
+        for n in 2..100 {
+            let cand = format!("{base}-{n}");
+            if profile::valid_alias(&cand) && !taken(&cand) {
+                return Ok(cand);
+            }
+        }
+    }
+    (1..100)
+        .map(|n| format!("folder-{n}"))
+        .find(|a| !taken(a))
+        .ok_or_else(|| language::text("mgr.no_alias").into())
 }
 
 #[cfg(test)]

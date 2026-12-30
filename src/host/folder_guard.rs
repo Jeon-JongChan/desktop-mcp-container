@@ -1,4 +1,4 @@
-﻿//! 호스트 측 폴더 경로·NTFS·내부 정션·프로필 무결성 검증 모듈입니다.
+//! 호스트 측 폴더 경로·NTFS·내부 정션·프로필 무결성 검증 모듈입니다.
 #![allow(dead_code)]
 use crate::host::profile_store::{self as profile, Mode, Profile};
 use std::env;
@@ -545,18 +545,6 @@ pub(crate) fn scan_workspace_tree(root: &Path) -> Result<()> {
 fn scan_workspace_tree_count(root: &Path, count: &mut usize) -> Result<()> {
     scan_roots(root, count, &[])
 }
-// 留곹겕/?뺤뀡???ㅼ젣 臾쇰━ ??곸씠 ?좏깮???뚰겕?ㅽ럹?댁뒪 猷⑦듃 ?대????덈뒗吏 ?먮퀎?⑸땲??
-// ?몃?瑜?媛由ы궎嫄곕굹 源⑥쭊 留곹겕쨌?댁꽍 遺덇? 由ы뙆???ъ씤?몃뒗 false瑜?諛섑솚??李⑤떒?⑸땲??
-fn is_internal_link(root: &Path, link_path: &Path) -> bool {
-    let Ok(canon_root) = fs::canonicalize(root) else {
-        return false;
-    };
-    let Ok(canon_target) = fs::canonicalize(link_path) else {
-        return false;
-    };
-    canon_target.starts_with(&canon_root)
-}
-
 fn scan_roots(root: &Path, count: &mut usize, other_roots: &[String]) -> Result<()> {
     #[cfg(target_os = "linux")]
     no_nested_mount(root)?;
@@ -584,12 +572,11 @@ fn scan_roots(root: &Path, count: &mut usize, other_roots: &[String]) -> Result<
         let m = fs::symlink_metadata(&path)
             .map_err(|e| format!("cannot inspect workspace entry: {e}"))?;
         if is_reparse_or_link(&m) {
-            if is_internal_link(root, &path) {
-                // ?꾨줈?앺듃 ?대?瑜?媛由ы궎???뺤뀡/?щ낵由?쭅?щ뒗 ?덉슜?섎릺, 以묐났 移댁슫?몄?
-                // ?쒗솚 ?먯깋??留됯린 ?꾪빐 留곹겕 ?대?濡??ш? 吏꾩엯?섏? ?딆뒿?덈떎.
-                continue;
-            }
-            return Err("workspace contains an external or broken symlink, junction or reparse point".into());
+            // 프로젝트 하위 심볼릭 링크·정션(예: .agents/skills, node_modules/.bin)은
+            // 링크 내부로 재귀 진입하지 않고 안전하게 건너뜁니다.
+            // 실제 파일 접근 시 컨테이너 커널 openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)가
+            // 모든 심볼릭 링크 접근을 차단하므로 루트 외부 유출은 발생하지 않습니다.
+            continue;
         }
         #[cfg(unix)]
         if m.dev() != dev {

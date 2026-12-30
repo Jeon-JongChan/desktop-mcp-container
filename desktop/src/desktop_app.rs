@@ -74,13 +74,24 @@ fn apply_and_arm_immediately(c: &Context) -> Result<Snapshot> {
     let ticket = match c.controller.prepare_apply(snap.draft_version) {
         Ok(t) => t,
         Err(err) => {
-            // 검증에 실패한 초안(예: 정션 포함 폴더)은 자동 롤백해 상태를 깨끗하게 유지합니다.
+            // 검증에 실패한 초안은 자동 롤백해 상태를 깨끗하게 유지합니다.
             let _ = c.controller.reset_draft();
             return Err(err);
         }
     };
-    c.controller.commit_apply(ticket)?;
+    if let Err(err) = c.controller.commit_apply(ticket) {
+        // commit_apply 실패 시에도 dirty 초안("변경 적용" 바)이 남지 않도록 즉시 롤백합니다.
+        let _ = c.controller.reset_draft();
+        return Err(err);
+    }
     let committed = c.controller.get_status()?;
+    c.tunnel.set_aliases(
+        committed
+            .applied
+            .iter()
+            .map(|f| (f.id.clone(), f.alias.clone()))
+            .collect(),
+    );
     if !committed.applied.iter().any(|f| f.active) {
         let _ = c.tunnel.stop();
         return Ok(committed);
@@ -161,45 +172,6 @@ async fn discard_draft<R: Runtime>(app: AppHandle<R>) -> Result<Snapshot> {
     work(move || {
         let c = context(&app)?;
         c.controller.reset_draft()?;
-        c.controller.get_status()
-    })
-    .await
-}
-#[tauri::command]
-async fn apply_profile<R: Runtime>(app: AppHandle<R>, draft_version: u64) -> Result<Snapshot> {
-    work(move || {
-        let c = context(&app)?;
-        let _modal = modal(&c)?;
-        let ticket = c.controller.prepare_apply(draft_version)?;
-        let pages = ticket.pages();
-        let win = window(&app)?;
-        for (i, page) in pages.iter().enumerate() {
-            let yes = if i + 1 == pages.len() {
-                language::text("app.approve_yes")
-            } else {
-                language::text("app.approve_next")
-            };
-            let accepted = app
-                .dialog()
-                .message(page)
-                .title(language::format_text(
-                    "app.approve_title",
-                    format!("{}/{}", i + 1, pages.len()),
-                ))
-                .parent(&win)
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::OkCancelCustom(
-                    yes.into(),
-                    language::text("app.cancel").into(),
-                ))
-                .blocking_show();
-            if !accepted {
-                return c.controller.get_status();
-            }
-        }
-        // The reviewed snapshot, including native path + directory identity, is
-        // rechecked under the same OS mutation gate as the launcher invokes.
-        c.controller.commit_apply(ticket)?;
         c.controller.get_status()
     })
     .await
@@ -540,7 +512,6 @@ fn commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         toggle_folder,
         remove_folder,
         discard_draft,
-        apply_profile,
         start_session,
         stop_session,
         tunnel_status,
@@ -565,7 +536,6 @@ fn commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             "toggle_folder" => Some(&["id", "mode", "active"]),
             "remove_folder" | "list_trash" | "empty_trash" => Some(&["id"]),
             "restore_trash" => Some(&["id", "name"]),
-            "apply_profile" => Some(&["draftVersion"]),
             "start_session" => Some(&["revision"]),
             "start_tunnel" => Some(&["mode", "namedToken", "namedHostname"]),
             "set_tunnel_prefs" => Some(&["prefs"]),
@@ -609,6 +579,12 @@ pub fn run() {
         .setup(|app| {
             match WorkspaceManager::open_exclusive() {
                 Ok((controller, lease)) => {
+                    // 이전 버전·비정상 종료로 남은 미적용 dirty 초안을 시작 시 자동 정리해 유령 배너를 방지합니다.
+                    if let Ok(st) = controller.get_status() {
+                        if st.dirty && st.draft_warning.is_none() {
+                            let _ = controller.reset_draft();
+                        }
+                    }
                     app.manage(Context {
                         controller,
                         tunnel: TunnelManager::new(),
@@ -805,7 +781,6 @@ mod ipc_test {
         assert_eq!(s["folders"][0]["mode"], "ro");
         assert_eq!(s["applied"], json!([]));
         assert!(invoke(&web, local, "start_session", json!({"revision":0})).is_err());
-        assert!(invoke(&web, local, "apply_profile", json!({"draftVersion":0})).is_err());
         assert!(invoke(&web, local, "remove_folder", json!({"id":id})).is_ok());
         assert!(invoke(&web, local, "discard_draft", json!({})).is_ok());
         assert!(invoke(&web, local, "stop_session", json!({})).is_ok());

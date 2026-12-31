@@ -4,6 +4,10 @@ __pycache__/
 *.zip
 .DS_Store
 .tools/*
+!.tools/.test/
+.tools/.test/*
+!.tools/.test/mcp_regression.rs
+!.tools/.test/http_regression.rs
 !.tools/setup-build-portable.ps1
 !.tools/build-release.ps1
 .docs/

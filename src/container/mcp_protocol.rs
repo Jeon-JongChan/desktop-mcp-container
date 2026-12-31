@@ -101,7 +101,13 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 length".into());
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        // 패딩 뒤의 데이터를 버리고 파일 교체에 성공하는 일을 막습니다.
+        if (chunk[2] == b'=' && chunk[3] != b'=')
+            || (chunk[3] == b'=' && i + 1 != bytes.len() / 4)
+        {
+            return Err("invalid base64 padding".into());
+        }
         let a = val(chunk[0]).ok_or("invalid base64 char")?;
         let b = val(chunk[1]).ok_or("invalid base64 char")?;
         out.push((a << 2) | (b >> 4));
@@ -504,14 +510,14 @@ impl Tool {
             return serde_json::to_string(&out).map_err(|_| "Could not encode lock result.".into());
         }
         if self == Self::ApplyBatch {
-            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-            let idem = args.get("idempotency_key").and_then(Value::as_str);
-            if !dry_run {
-                if let Some(k) = idem {
-                    if let Some(cached) = limits.idempotency.get(k) {
-                        return Ok(cached.clone());
-                    }
-                }
+            let dry_run = crate::parse_dry_run(args.get("dry_run"))?;
+            // select에서 검증한 폴더 ID로 같은 세션의 다른 폴더와 재시도 결과를 구분합니다.
+            let workspace = args.get("workspace_id").and_then(Value::as_str).unwrap_or("");
+            let idem = args.get("idempotency_key").and_then(Value::as_str)
+                .filter(|_| !dry_run)
+                .map(|key| format!("{workspace}:{key}"));
+            if let Some(cached) = idem.as_ref().and_then(|key| limits.idempotency.get(key)) {
+                return Ok(cached.clone());
             }
             let arr = args
                 .get("operations")
@@ -523,9 +529,7 @@ impl Tool {
                     .as_object()
                     .ok_or_else(|| "each operation must be an object".to_string())?;
                 let op_name = text_arg(obj, "op")?;
-                let expected_sha256 = obj
-                    .get("expected_sha256")
-                    .and_then(Value::as_str)
+                let expected_sha256 = crate::expected_sha256(obj.get("expected_sha256"))?
                     .map(str::to_owned);
                 let parsed = match op_name {
                     "mkdir" => BatchOp::Mkdir {
@@ -573,7 +577,7 @@ impl Tool {
                     if limits.idempotency.len() >= 64 {
                         limits.idempotency.clear();
                     }
-                    limits.idempotency.insert(k.to_owned(), encoded.clone());
+                    limits.idempotency.insert(k, encoded.clone());
                 }
             }
             return Ok(encoded);
@@ -766,7 +770,7 @@ impl Tool {
                         "Session write budget exceeded ({MAX_SESSION_WRITES} successful mutations or {MAX_SESSION_WRITE_BYTES} bytes)."
                     ));
                 }
-                let expected = args.get("expected_sha256").and_then(Value::as_str);
+                let expected = crate::expected_sha256(args.get("expected_sha256"))?;
                 fs.check_expected_sha256(path, expected)?;
                 let msg = fs.patch(path, old_text, new_text)?;
                 limits.writes += 1;
@@ -791,7 +795,7 @@ impl Tool {
                 if delivery != "inline" {
                     return Err("'delivery' must be 'url' or 'inline'.".into());
                 }
-                let expected = args.get("expected_sha256").and_then(Value::as_str);
+                let expected = crate::expected_sha256(args.get("expected_sha256"))?;
                 fs.check_expected_sha256(path, expected)?;
                 let b64 = text_arg(args, "base64")?;
                 let raw = decode_base64(b64)?;
@@ -847,7 +851,7 @@ impl Tool {
                         "Session write budget exceeded ({MAX_SESSION_WRITES} successful writes or {MAX_SESSION_WRITE_BYTES} bytes)."
                     ));
                 }
-                let expected = args.get("expected_sha256").and_then(Value::as_str);
+                let expected = crate::expected_sha256(args.get("expected_sha256"))?;
                 fs.check_expected_sha256(path, expected)?;
                 // The single, session-wide budget is checked before mutation.
                 // The pinned FileAccess also independently enforces its root's mode.
@@ -1135,6 +1139,8 @@ fn serve_session<R: BufRead, W: Write>(
 
 #[cfg(test)]
 mod tests {
+    include!("../../.tools/.test/mcp_regression.rs");
+
     use super::*;
     use std::fs::{self, DirBuilder};
     use std::io::{BufReader, Cursor};

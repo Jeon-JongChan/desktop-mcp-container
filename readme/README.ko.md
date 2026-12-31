@@ -79,7 +79,7 @@ flowchart LR
 | `workspace_list` | `workspace_id`, 선택적 `path` | 디렉터리 한 단계 목록 조회 (최대 256개) |
 | `workspace_tree` | `workspace_id`, 선택적 `path`, `max_depth` | 프로젝트 전체 폴더·파일 트리와 크기 1회 조회 (대용량 빌드/캐시 폴더 생략) |
 | `workspace_search` | `workspace_id`, `query`, 선택적 `path` | 프로젝트 전체 UTF-8 텍스트 파일 대소문자 무시 검색 (`경로:줄: 내용`) |
-| `workspace_archive` | `workspace_id`, 선택적 `path`, `delivery` (`inline`/`url`) | `.tar.gz` 압축 반환(`inline`: base64 직접 전달, `url`: 원격 터널 60초·1회용 HTTPS 다운로드 URL) |
+| `workspace_archive` | `workspace_id`, 선택적 `path`, `delivery` (`inline`/`url`) | `.tar.gz` 압축 반환(`inline`: base64 직접 전달, `url`: 원격 터널 최대 10분간 재사용 가능한 HTTPS 다운로드 URL) |
 | `workspace_read` | `workspace_id`, `path` | 64 KiB 이하 UTF-8 일반 파일 읽기 |
 | `workspace_write` | `workspace_id`, `path`, `content`, `mode` (`create`/`replace`) | RW 워크스페이스 전용 파일 생성·교체 |
 | `workspace_move` | `workspace_id`, `from`, `to` | 같은 RW 워크스페이스 내 일반 파일 원자적 이동·이름 변경(기존 파일 덮어쓰기 차단) |
@@ -98,6 +98,6 @@ flowchart LR
 # 단위 테스트 실행 + .tools\target-msvc\release\desktop-workspace-mcp.exe 빌드
 .\.tools\build-release.ps1
 
-# 내장 Linux musl MCP 서버 및 초경량 WSL2 rootfs까지 함께 재빌드
-.\.tools\build-release.ps1 -RebuildServer
+# 기존 내장 Linux 서버가 있으면 재사용합니다. 기본 빌드는 서버와 rootfs를 다시 패키징합니다.
+.\.tools\build-release.ps1 -SkipServer
 ```

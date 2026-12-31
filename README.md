@@ -79,7 +79,7 @@ flowchart LR
 | `workspace_list` | `workspace_id`, optional `path` | Lists one directory level (up to 256 entries) |
 | `workspace_tree` | `workspace_id`, optional `path`, `max_depth` | Recursively lists the project tree with file sizes (skips heavy build/cache dirs) |
 | `workspace_search` | `workspace_id`, `query`, optional `path` | Case-insensitive substring search across UTF-8 project files |
-| `workspace_archive` | `workspace_id`, optional `path`, `delivery` (`inline`/`url`) | Exports `.tar.gz` as inline base64 or a 60s one-time HTTPS `/download/<token>` URL over remote tunnel |
+| `workspace_archive` | `workspace_id`, optional `path`, `delivery` (`inline`/`url`) | Exports `.tar.gz` as inline base64 or a reusable HTTPS `/download/<token>` URL (up to 10 minutes) over remote tunnel |
 | `workspace_read` | `workspace_id`, `path` | Reads UTF-8 regular files up to 64 KiB |
 | `workspace_write` | `workspace_id`, `path`, `content`, `mode` (`create`/`replace`) | Creates or atomically replaces files in RW workspaces only |
 | `workspace_move` | `workspace_id`, `from`, `to` | Atomically moves/renames a regular file within the same RW workspace (never overwrites existing files) |
@@ -98,8 +98,8 @@ All toolchains and build outputs stay strictly inside `.tools/`:
 # Run unit tests and build .tools\target-msvc\release\desktop-workspace-mcp.exe
 .\.tools\build-release.ps1
 
-# Also cross-compile and repackage the embedded Linux musl MCP server + minimal WSL2 rootfs
-.\.tools\build-release.ps1 -RebuildServer
+# Reuse the existing embedded Linux server if available (the default build repackages it)
+.\.tools\build-release.ps1 -SkipServer
 ```
 
 ---

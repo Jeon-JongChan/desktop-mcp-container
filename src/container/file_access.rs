@@ -532,15 +532,25 @@ impl FileAccess {
 
     /// 최대 2 MiB 바이너리 바이트를 안전하게 스테이징·원자적 교체로 저장합니다(`workspace_upload` inline용).
     pub fn write_binary(&self, path: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
-        if !self.writable {
-            return Err("workspace is read-only".into());
-        }
-        relative(path, false)?;
         if bytes.len() > MAX_ARCHIVE_INLINE_GZ_BYTES {
             return Err(format!(
                 "binary payload exceeds {MAX_ARCHIVE_INLINE_GZ_BYTES}-byte inline limit; use delivery='url' for up to 1 GiB"
             ));
         }
+        self.publish_binary(path, &mut io::Cursor::new(bytes), replace)
+    }
+
+    /// 인라인 입력과 롤백 백업을 동일한 경로 검증과 스테이징 절차로 저장합니다.
+    fn publish_binary(
+        &self,
+        path: &str,
+        source: &mut (impl Read + io::Seek),
+        replace: bool,
+    ) -> Result<(), String> {
+        if !self.writable {
+            return Err("workspace is read-only".into());
+        }
+        relative(path, false)?;
         let (parent_path, leaf) = path.rsplit_once('/').unwrap_or((".", path));
         let parent_rel = CString::new(parent_path).expect("validated path");
         let leaf = CString::new(leaf).expect("validated path");
@@ -565,9 +575,7 @@ impl FileAccess {
 
         let mut stage = Stage::new(&parent)?;
         regular(&metadata(&stage.file)?)?;
-        stage
-            .file
-            .write_all(bytes)
+        io::copy(source, &mut stage.file)
             .map_err(|e| context("cannot write staging file", e))?;
         if let Some((_, m, _)) = &old {
             preserve_access(&stage.file, m)?;
@@ -612,10 +620,10 @@ impl FileAccess {
                 return Ok(());
             }
             // create 폴백: O_EXCL로 새 파일 생성 후 바이너리 기록
+            source.rewind().map_err(|e| context("cannot rewind binary input", e))?;
             let mut fresh = open2(pfd, &leaf, NEW_FLAGS, 0o600, SCOPED)
                 .map_err(|e| context("exclusive binary creation refused", e))?;
-            fresh
-                .write_all(bytes)
+            io::copy(source, &mut fresh)
                 .map_err(|e| context("binary write failed", e))?;
             fresh
                 .sync_data()
@@ -2003,15 +2011,14 @@ impl FileAccess {
         let c_bak = CString::new(bak).map_err(|_| "invalid backup filename")?;
         let pin = scoped(batch_dir.as_raw_fd(), &c_bak, PIN)
             .map_err(|e| context("cannot locate backup file", e))?;
+        regular(&metadata(&pin)?)?;
         let mut src = reopen(&self.proc_fds, &pin, libc::O_RDONLY)?;
-        let mut bytes = Vec::new();
-        src.read_to_end(&mut bytes)
-            .map_err(|e| context("cannot read backup file", e))?;
         let exists = self.sha256_of_path(path)?.is_some();
         if let Some((parent, _)) = path.rsplit_once('/') {
             let _ = self.mkdir(parent);
         }
-        self.write_binary(path, &bytes, exists)
+        // 백업은 인라인 전송 한도와 무관하므로 메모리에 모두 올리지 않고 복원합니다.
+        self.publish_binary(path, &mut src, exists)
     }
 
     /// 저장된 `batch_id`의 백업 매니페스트를 읽어 해당 일괄 적용 전체를 직전 상태로 수동 복원합니다.

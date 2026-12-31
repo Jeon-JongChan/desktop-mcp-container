@@ -1065,6 +1065,23 @@ struct DiskArchiveMeta {
     sha256: String,
 }
 
+/// 원격 전송에서도 명시한 활성 폴더의 권한을 확인한 뒤 해당 폴더만 반환합니다.
+fn transfer_workspace(id: Option<&str>, write: bool) -> Result<profile::Workspace, String> {
+    let id = id.filter(|s| profile::valid_id(s))
+        .ok_or_else(|| "A valid workspace_id is required.".to_owned())?;
+    let p = profile::load()?;
+    if !p.enabled {
+        return Err("workspace access is currently disabled".into());
+    }
+    let ws = p.workspaces.into_iter()
+        .find(|w| w.id == id && w.active)
+        .ok_or_else(|| "unknown or disabled workspace_id".to_owned())?;
+    if write && ws.mode != Mode::Rw {
+        return Err("The selected workspace is read-only.".into());
+    }
+    Ok(ws)
+}
+
 /// 비공개 저장소 `downloads/`에 승인된 워크스페이스(또는 하위 경로·선별 `paths`)를 64 KiB 스트리밍으로 `.tar.gz` 압축합니다.
 /// 최대 1 GiB / 10,000개 파일까지 RAM 2 MB 미만으로 안전하게 처리하며, 심볼릭 링크·경로 탈출을 차단합니다.
 fn build_disk_archive(
@@ -1074,22 +1091,7 @@ fn build_disk_archive(
     include_ignored: bool,
     downloads: &DownloadStore,
 ) -> Result<DiskArchiveMeta, String> {
-    let p = profile::load()?;
-    if !p.enabled {
-        return Err("workspace access is currently disabled".into());
-    }
-    let ws = match workspace_id {
-        Some(id) => p
-            .workspaces
-            .iter()
-            .find(|w| w.id == id && w.active)
-            .ok_or_else(|| "unknown or disabled workspace_id".to_owned())?,
-        None => p
-            .workspaces
-            .iter()
-            .find(|w| w.active)
-            .ok_or_else(|| "no active workspace".to_owned())?,
-    };
+    let ws = transfer_workspace(workspace_id, false)?;
     let clean_rel = rel_path.trim().trim_matches('/');
     if !clean_rel.is_empty() && !clean_rel.split('/').all(is_safe_archive_component) {
         return Err("invalid archive path".into());
@@ -1596,11 +1598,10 @@ fn build_url_upload_rpc_reply(
     let ws_id = args.and_then(|a| a.get("workspace_id")).and_then(|v| v.as_str());
     let rel_path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("").trim();
     let mode_str = args.and_then(|a| a.get("mode")).and_then(|v| v.as_str()).unwrap_or("create");
-    let expected_sha256 = args
-        .and_then(|a| a.get("expected_sha256"))
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
     let outcome: Result<serde_json::Value, String> = (|| {
+        let expected_sha256 = workspace_mcp::expected_sha256(
+            args.and_then(|a| a.get("expected_sha256")),
+        )?.map(str::to_owned);
         let replace = match mode_str {
             "create" => false,
             "replace" => true,
@@ -1609,25 +1610,7 @@ fn build_url_upload_rpc_reply(
         if rel_path.is_empty() || rel_path.len() > 4095 || !rel_path.split('/').all(is_safe_archive_component) {
             return Err("invalid upload path".into());
         }
-        let p = profile::load()?;
-        if !p.enabled {
-            return Err("workspace access is currently disabled".into());
-        }
-        let ws = match ws_id {
-            Some(wid) => p
-                .workspaces
-                .iter()
-                .find(|w| w.id == wid && w.active)
-                .ok_or_else(|| "unknown or disabled workspace_id".to_owned())?,
-            None => p
-                .workspaces
-                .iter()
-                .find(|w| w.active)
-                .ok_or_else(|| "no active workspace".to_owned())?,
-        };
-        if ws.mode != Mode::Rw {
-            return Err("The selected workspace is read-only.".into());
-        }
+        let ws = transfer_workspace(ws_id, true)?;
         let dst = resolve_confined_host_path(&ws.path, rel_path)?;
         let parent = dst.parent().ok_or_else(|| "invalid parent directory".to_owned())?;
         let pmeta = fs::symlink_metadata(parent)
@@ -1906,6 +1889,30 @@ fn stream_http_upload(
     })
 }
 
+/// 압축 파일 적용 전후의 해시 조건을 같은 규칙으로 검사합니다.
+fn archive_hashes(
+    args: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<HashMap<String, String>, String> {
+    let Some(value) = args.and_then(|a| a.get(field)) else {
+        return Ok(HashMap::new());
+    };
+    let obj = value.as_object().ok_or_else(|| format!("{field} must be an object"))?;
+    if obj.len() > MAX_APPLY_ARCHIVE_FILES {
+        return Err(format!("{field} exceeds 5,000 entries"));
+    }
+    let mut hashes = HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        let s = v.as_str().ok_or_else(|| format!("{field}['{k}'] must be a string"))?;
+        let norm = k.trim().trim_matches('/').replace('\\', "/");
+        if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
+            return Err(format!("invalid path in {field}: '{k}'"));
+        }
+        hashes.insert(norm, s.trim().to_ascii_lowercase());
+    }
+    Ok(hashes)
+}
+
 /// `workspace_apply_archive` MCP 요청에 대해 10분 만료 `.zip`/`.tar.gz` 일괄 적용 업로드 URL을 발급합니다.
 /// `idempotency_key`가 이미 완료된 경우 즉시 캐시된 결과를 반환합니다.
 fn build_apply_archive_rpc_reply(
@@ -1921,10 +1928,6 @@ fn build_apply_archive_rpc_reply(
         .and_then(|a| a.get("format"))
         .and_then(|v| v.as_str())
         .unwrap_or("zip");
-    let dry_run = args
-        .and_then(|a| a.get("dry_run"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let idem_key = args
         .and_then(|a| a.get("idempotency_key"))
         .and_then(|v| v.as_str())
@@ -1932,76 +1935,22 @@ fn build_apply_archive_rpc_reply(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    if let Some(ref key) = idem_key {
-        if let Ok(cache) = idempotency.lock() {
-            if let Some(cached) = cache.get(key) {
-                let rpc = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{"type": "text", "text": cached.to_string()}],
-                        "isError": false
-                    }
-                });
-                return serde_json::to_string(&rpc).ok();
+    let outcome: Result<serde_json::Value, String> = (|| {
+        let dry_run = workspace_mcp::parse_dry_run(args.and_then(|a| a.get("dry_run")))?;
+        let expected_hashes = archive_hashes(args, "expected_hashes")?;
+        let expected_post_hashes = archive_hashes(args, "expected_post_hashes")?;
+        let ws = transfer_workspace(ws_id, true)?;
+        // 미리보기는 이전 실행의 성공 응답 대신 현재 충돌 상태를 검사합니다.
+        let idem_key = idem_key.filter(|_| !dry_run).map(|key| format!("{}:{key}", ws.id));
+        if let Some(ref key) = idem_key {
+            if let Ok(cache) = idempotency.lock() {
+                if let Some(cached) = cache.get(key) {
+                    return Ok(cached.clone());
+                }
             }
         }
-    }
-
-    let outcome: Result<serde_json::Value, String> = (|| {
         if format != "zip" && format != "tar.gz" {
             return Err("'format' must be 'zip' or 'tar.gz'.".into());
-        }
-        let mut expected_hashes = HashMap::new();
-        if let Some(obj) = args.and_then(|a| a.get("expected_hashes")).and_then(|v| v.as_object()) {
-            if obj.len() > MAX_APPLY_ARCHIVE_FILES {
-                return Err("expected_hashes exceeds 5,000 entries".into());
-            }
-            for (k, v) in obj {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| format!("expected_hashes['{k}'] must be a string"))?;
-                let norm = k.trim().trim_matches('/').replace('\\', "/");
-                if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
-                    return Err(format!("invalid path in expected_hashes: '{k}'"));
-                }
-                expected_hashes.insert(norm, s.trim().to_ascii_lowercase());
-            }
-        }
-        let mut expected_post_hashes = HashMap::new();
-        if let Some(obj) = args.and_then(|a| a.get("expected_post_hashes")).and_then(|v| v.as_object()) {
-            if obj.len() > MAX_APPLY_ARCHIVE_FILES {
-                return Err("expected_post_hashes exceeds 5,000 entries".into());
-            }
-            for (k, v) in obj {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| format!("expected_post_hashes['{k}'] must be a string"))?;
-                let norm = k.trim().trim_matches('/').replace('\\', "/");
-                if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
-                    return Err(format!("invalid path in expected_post_hashes: '{k}'"));
-                }
-                expected_post_hashes.insert(norm, s.trim().to_ascii_lowercase());
-            }
-        }
-        let p = profile::load()?;
-        if !p.enabled {
-            return Err("workspace access is currently disabled".into());
-        }
-        let ws = match ws_id {
-            Some(wid) => p
-                .workspaces
-                .iter()
-                .find(|w| w.id == wid && w.active)
-                .ok_or_else(|| "unknown or disabled workspace_id".to_owned())?,
-            None => p
-                .workspaces
-                .iter()
-                .find(|w| w.active)
-                .ok_or_else(|| "no active workspace".to_owned())?,
-        };
-        if ws.mode != Mode::Rw {
-            return Err("The selected workspace is read-only.".into());
         }
         let token = profile::new_id()?;
         if let Ok(mut map) = applies.lock() {
@@ -2414,7 +2363,18 @@ fn execute_archive_apply(
     jobs: &JobStore,
     idempotency: &IdempotencyStore,
 ) -> Result<serde_json::Value, String> {
-    execute_archive_apply_core(archive_path, ticket, job_id, cancel, jobs, idempotency, true)
+    let result = execute_archive_apply_core(archive_path, ticket, job_id, cancel, jobs, idempotency, true);
+    // 압축 해석·사전 검사에서 바로 반환된 오류도 기록하되 취소 상태는 보존합니다.
+    if let Err(err) = &result {
+        if let Ok(mut map) = jobs.lock() {
+            if let Some(job) = map.get_mut(job_id).filter(|j| j.status == "running") {
+                job.status = "failed".into();
+                job.phase = "done".into();
+                job.error = Some(err.clone());
+            }
+        }
+    }
+    result
 }
 
 /// 아카이브 일괄 적용 핵심 엔진입니다(`verify_profile=false`는 단위·회귀 테스트 전용).
@@ -2601,15 +2561,11 @@ fn execute_archive_apply_core(
                 None
             };
             let stage = parent.join(format!(".workspace-mcp-stage-{job_id}-{idx}"));
-            let mut f = File::create(&stage).map_err(|e| format!("stage create failed: {e}"))?;
-            f.write_all(&data)
-                .map_err(|e| format!("stage write failed: {e}"))?;
-            let _ = f.sync_data();
+            let mut f = File::create_new(&stage).map_err(|e| format!("stage create failed: {e}"))?;
+            let prepared = f.write_all(&data).and_then(|_| f.sync_data());
             drop(f);
-            if existed {
-                let _ = fs::remove_file(&dst);
-            }
-            if let Err(e) = fs::rename(&stage, &dst) {
+            // 현재 항목은 아직 복구 목록에 없으므로 같은 폴더에서 원본을 한 번에 교체합니다.
+            if let Err(e) = prepared.and_then(|_| fs::rename(&stage, &dst)) {
                 let _ = fs::remove_file(&stage);
                 return Err(format!("commit failed for '{rel_path}': {e}"));
             }
@@ -3736,6 +3692,8 @@ fn write_http_response_with_session(
 
 #[cfg(test)]
 mod tests {
+    include!("../../.tools/.test/http_regression.rs");
+
     use super::*;
 
     #[test]

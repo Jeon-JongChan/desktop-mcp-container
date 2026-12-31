@@ -49,7 +49,7 @@
 | `workspace_list` | 列出单层目录内容（最多 256 项） |
 | `workspace_tree` | 一次性递归列出项目目录树与文件大小（默认跳过构建/缓存目录） |
 | `workspace_search` | 在项目 UTF-8 文本文件中全局搜索关键字（`路径:行号: 内容`） |
-| `workspace_archive` | 导出 `.tar.gz` 压缩包（`inline`：base64 直接返回 / `url`：远程隧道 60 秒一次性 HTTPS 下载链接） |
+| `workspace_archive` | 导出 `.tar.gz` 压缩包（`inline`：base64 直接返回 / `url`：远程隧道 最长 10 分钟内可重复使用的 HTTPS 下载链接） |
 | `workspace_read` | 读取 64 KiB 以内的 UTF-8 普通文本文件 |
 | `workspace_write` | 在读写工作区内新建或原子替换文件（`create`/`replace`） |
 | `workspace_move` | 在同一读写工作区内移动/重命名普通文件（禁止覆盖已有文件） |
@@ -67,6 +67,6 @@
 ```powershell
 # 运行单元测试并构建发布版 .exe
 .\.tools\build-release.ps1
-# 同时重新编译并打包内置 Linux MCP 服务器与超轻量 WSL2 rootfs
-.\.tools\build-release.ps1 -RebuildServer
+# 如有已打包的内置 Linux 服务器，则复用
+.\.tools\build-release.ps1 -SkipServer
 ```

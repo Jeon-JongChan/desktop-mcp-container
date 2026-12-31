@@ -49,7 +49,7 @@
 | `workspace_list` | Lista un nivel de directorio (hasta 256 entradas) |
 | `workspace_tree` | Lista recursivamente el árbol del proyecto con tamaños (omite carpetas pesadas de compilación/caché) |
 | `workspace_search` | Busca texto sin distinguir mayúsculas en los archivos UTF-8 del proyecto |
-| `workspace_archive` | Exporta `.tar.gz` como base64 (`inline`) o URL HTTPS de descarga única por 60 s (`url`) en túnel remoto |
+| `workspace_archive` | Exporta `.tar.gz` como base64 (`inline`) o URL HTTPS de descarga reutilizable hasta 10 minutos (`url`) en túnel remoto |
 | `workspace_read` | Lee archivos de texto UTF-8 de hasta 64 KiB |
 | `workspace_write` | Crea o reemplaza atómicamente archivos en espacios RW (`create`/`replace`) |
 | `workspace_move` | Mueve o renombra archivos regulares dentro del mismo espacio RW sin sobrescribir existentes |
@@ -67,6 +67,6 @@
 ```powershell
 # Pruebas unitarias y compilación portable del .exe
 .\.tools\build-release.ps1
-# Recompilar también el servidor Linux musl y el rootfs mínimo de WSL2
-.\.tools\build-release.ps1 -RebuildServer
+# Reutilizar el servidor Linux integrado si ya existe
+.\.tools\build-release.ps1 -SkipServer
 ```

@@ -49,7 +49,7 @@
 | `workspace_list` | 1 階層分のディレクトリ一覧を取得（最大 256 件） |
 | `workspace_tree` | プロジェクト全体のツリーとファイルサイズを一括取得（ビルド/キャッシュ除外） |
 | `workspace_search` | UTF-8 テキストファイル全体からキーワード検索（`path:line: snippet`） |
-| `workspace_archive` | `.tar.gz` 圧縮エクスポート（`inline`: base64 直接返却 / `url`: 60秒・1回限り HTTPS ダウンロード URL） |
+| `workspace_archive` | `.tar.gz` 圧縮エクスポート（`inline`: base64 直接返却 / `url`: 最大10分間再利用可能な HTTPS ダウンロード URL） |
 | `workspace_read` | 64 KiB 以下の UTF-8 通常ファイルを読み込み |
 | `workspace_write` | RW ワークスペースでファイルを作成または原子的に置換（`create`/`replace`） |
 | `workspace_move` | 同一 RW ワークスペース内で通常ファイルを移動・リネーム（既存ファイルの上書き禁止） |
@@ -67,6 +67,6 @@
 ```powershell
 # 単体テスト + リリースビルド
 .\.tools\build-release.ps1
-# 内蔵 Linux MCP サーバー＋超軽量 WSL2 rootfs も再ビルド
-.\.tools\build-release.ps1 -RebuildServer
+# 既存の内蔵 Linux サーバーがあれば再利用
+.\.tools\build-release.ps1 -SkipServer
 ```

@@ -145,6 +145,7 @@ struct PendingUpload {
     stage_path: PathBuf,
     alias: String,
     expires_at: Instant,
+    write_lock: Arc<Mutex<()>>,
 }
 type UploadStore = Arc<Mutex<HashMap<String, PendingUpload>>>;
 
@@ -203,8 +204,10 @@ struct HttpHead {
     auth_header: Option<String>,
     session_id: Option<String>,
     content_length: u64,
+    has_transfer_encoding: bool,
     upload_offset: Option<u64>,
     upload_final: Option<bool>,
+    body_prefix: Vec<u8>,
 }
 
 #[cfg(embedded_cloudflared)]
@@ -1237,7 +1240,7 @@ fn is_host_reparse_or_link(meta: &fs::Metadata) -> bool {
 /// `rel_path`의 모든 중간 디렉터리·최종 컴포넌트를 한 단계씩 검사해
 /// 심볼릭 링크·정션(`FILE_ATTRIBUTE_REPARSE_POINT`) 경유 및 경로 탈출을 차단합니다.
 fn resolve_confined_host_path(ws_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
-    let clean = rel_path.trim().trim_matches('/');
+    let clean = rel_path.trim_matches('/');
     if clean.is_empty() || clean.len() > 4095 {
         return Err("invalid relative path".into());
     }
@@ -1278,18 +1281,43 @@ fn resolve_confined_host_path(ws_root: &Path, rel_path: &str) -> Result<PathBuf,
             Err(e) => return Err(format!("cannot inspect '{rel_path}': {e}")),
         }
     }
+    if !cur.starts_with(ws_root) {
+        return Err(format!("resolved path escapes workspace root: '{rel_path}'"));
+    }
     Ok(cur)
 }
 
+/// 업로드·아카이브 경로의 단일 컴포넌트가 호스트 파일시스템에서 안전한지 검증합니다.
+/// `.git`, 드라이브/ADS 콜론(`:`), Windows 예약 장치명, 제어 문자를 모두 차단합니다.
 fn is_safe_archive_component(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name != ".mcp-trash"
-        && name != ".mcp-lock"
-        && !name.starts_with(".workspace-mcp-stage-")
-        && !name.contains('\\')
-        && !name.contains('\0')
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(".mcp-trash")
+        || name.eq_ignore_ascii_case(".mcp-lock")
+        || name.starts_with(".workspace-mcp-stage-")
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+    let base = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|p| {
+        base.strip_prefix(p).is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                    | "\u{00B9}" | "\u{00B2}" | "\u{00B3}"
+            )
+        })
+    });
+    !reserved
 }
 
 /// 명시적으로 선별된 상대 경로(`paths`) 목록만 중간 정션/심볼릭 링크 차단 후 POSIX ustar 스트림에 기록합니다.
@@ -1657,6 +1685,7 @@ fn build_url_upload_rpc_reply(
                     stage_path,
                     alias: ws.alias.clone(),
                     expires_at: now + Duration::from_secs(DOWNLOAD_TTL_SECS),
+                    write_lock: Arc::new(Mutex::new(())),
                 },
             );
         }
@@ -1699,12 +1728,17 @@ enum UploadOutcome {
 /// HTTP `PUT/POST /upload/<token>` 본문을 64 KiB 청크로 스테이징 파일에 기록하고,
 /// 최종 청크(또는 단일 요청)일 때 `expected_sha256` 재검증 후 원자적으로 교체합니다.
 fn stream_http_upload(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     content_length: u64,
     upload_offset: Option<u64>,
     upload_final: Option<bool>,
     ticket: &PendingUpload,
 ) -> Result<UploadOutcome, String> {
+    // 동일 토큰에 대한 동시 재시도 요청이 같은 스테이징 파일을 덮어쓰지 않도록 직렬화합니다.
+    let _write_guard = ticket
+        .write_lock
+        .lock()
+        .map_err(|_| "upload write lock poisoned".to_owned())?;
     if content_length > MAX_DISK_UPLOAD_BYTES {
         return Err("upload exceeds 1 GiB limit".into());
     }
@@ -1816,22 +1850,55 @@ fn stream_http_upload(
                 let _ = fs::remove_file(stage_path);
                 return Err("refusing to replace non-regular target".into());
             }
-            let _ = fs::remove_file(&dst);
         }
     } else if dst.exists() {
         let _ = fs::remove_file(stage_path);
         return Err("destination already exists".into());
     }
-    // 비공개 저장소(downloads/)와 워크스페이스가 다른 드라이브일 수 있으므로
-    // rename 실패 시 대상 폴더 내 일시 파일로 스트리밍 복사 후 원자적 rename합니다.
-    if fs::rename(stage_path, &dst).is_err() {
-        let local_tmp = parent.join(format!(".workspace-mcp-stage-{}", profile::new_id()?));
-        let copy_res = fs::copy(stage_path, &local_tmp).and_then(|_| fs::rename(&local_tmp, &dst));
-        let _ = fs::remove_file(&local_tmp);
-        let _ = fs::remove_file(stage_path);
-        if let Err(e) = copy_res {
-            return Err(format!("atomic commit failed: {e}"));
+    // 원본 파일을 먼저 삭제하지 않고, 대상 폴더 내 임시 파일 준비 완료 후에만 교체합니다(데이터 유실 방지).
+    let commit_res: io::Result<()> = if !dst.exists() && fs::rename(stage_path, &dst).is_ok() {
+        Ok(())
+    } else {
+        let id = profile::new_id().map_err(|e| format!("cannot allocate stage id: {e}"))?;
+        let local_tmp = parent.join(format!(".workspace-mcp-stage-{id}"));
+        let prepared: io::Result<()> = fs::rename(stage_path, &local_tmp).or_else(|_| {
+            fs::copy(stage_path, &local_tmp)?;
+            let _ = fs::remove_file(stage_path);
+            Ok(())
+        });
+        if let Err(e) = prepared {
+            let _ = fs::remove_file(&local_tmp);
+            let _ = fs::remove_file(stage_path);
+            return Err(format!("staging copy failed: {e}"));
         }
+        if dst.exists() {
+            let bak = parent.join(format!(".workspace-mcp-stage-bak-{id}"));
+            if let Err(e) = fs::rename(&dst, &bak) {
+                let _ = fs::remove_file(&local_tmp);
+                return Err(format!("cannot swap existing target: {e}"));
+            }
+            match fs::rename(&local_tmp, &dst) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&bak);
+                    Ok(())
+                }
+                Err(e) => {
+                    // 새 파일 교체 실패 시 원본 백업을 즉시 복원합니다.
+                    let _ = fs::rename(&bak, &dst);
+                    let _ = fs::remove_file(&local_tmp);
+                    Err(e)
+                }
+            }
+        } else {
+            let res = fs::rename(&local_tmp, &dst);
+            if res.is_err() {
+                let _ = fs::remove_file(&local_tmp);
+            }
+            res
+        }
+    };
+    if let Err(e) = commit_res {
+        return Err(format!("atomic commit failed: {e}"));
     }
     Ok(UploadOutcome::Committed {
         bytes: total_len,
@@ -2223,12 +2290,33 @@ fn parse_zip_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
 }
 
 /// `.tar.gz`(POSIX ustar) 아카이브의 일반 파일 엔트리를 안전하게 파싱합니다(심볼릭 링크·경로 탈출 차단).
+/// PAX 확장 헤더(`typeflag == 'x'`)에서 `path=` 값을 추출합니다.
+fn parse_pax_path(raw: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let sp = raw[pos..].iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&raw[pos..pos + sp]).ok()?;
+        let rec_len = len_str.parse::<usize>().ok()?;
+        if rec_len == 0 || pos + rec_len > raw.len() {
+            break;
+        }
+        let rec = &raw[pos + sp + 1..pos + rec_len];
+        let trimmed = rec.strip_suffix(b"\n").unwrap_or(rec);
+        if let Some(val) = trimmed.strip_prefix(b"path=") {
+            return std::str::from_utf8(val).ok().map(str::to_owned);
+        }
+        pos += rec_len;
+    }
+    None
+}
+
 fn parse_tar_gz_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
     let file = File::open(archive_path).map_err(|e| format!("cannot open tar.gz: {e}"))?;
     let mut dec = GzDecoder::new(BufReader::new(file));
     let mut entries = Vec::new();
     let mut total_raw = 0u64;
     let mut header = [0u8; 512];
+    let mut pending_long_path: Option<String> = None;
     loop {
         match dec.read_exact(&mut header) {
             Ok(()) => {}
@@ -2257,13 +2345,37 @@ fn parse_tar_gz_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String
         let typeflag = header[156];
         let pad = ((512 - (size % 512)) % 512) as usize;
 
+        if matches!(typeflag, b'x' | b'L') {
+            // PAX 확장 헤더('x') 또는 GNU LongLink('L')에서 100바이트 초과/유니코드 경로를 복원합니다.
+            if size > 64 * 1024 {
+                return Err("tar extended header exceeds 64 KiB limit".into());
+            }
+            let mut ext = vec![0u8; size as usize];
+            dec.read_exact(&mut ext)
+                .map_err(|e| format!("tar.gz extended header error: {e}"))?;
+            if pad > 0 {
+                let mut skip = [0u8; 512];
+                dec.read_exact(&mut skip[..pad])
+                    .map_err(|e| format!("tar.gz padding error: {e}"))?;
+            }
+            pending_long_path = if typeflag == b'x' {
+                parse_pax_path(&ext)
+            } else {
+                std::str::from_utf8(&ext)
+                    .ok()
+                    .map(|s| s.trim_end_matches('\0').to_owned())
+            };
+            continue;
+        }
+        let resolved_raw = pending_long_path.take().unwrap_or(full_raw);
+
         if matches!(typeflag, b'1' | b'2') {
-            return Err(format!("links are not allowed in archive: '{full_raw}'"));
+            return Err(format!("links are not allowed in archive: '{resolved_raw}'"));
         }
         if matches!(typeflag, b'0' | 0) {
-            let norm = full_raw.trim_start_matches("./").replace('\\', "/");
+            let norm = resolved_raw.trim_start_matches("./").replace('\\', "/");
             if norm.is_empty() || !norm.split('/').all(is_safe_archive_component) {
-                return Err(format!("unsafe path in tar.gz archive: '{full_raw}'"));
+                return Err(format!("unsafe path in tar.gz archive: '{resolved_raw}'"));
             }
             if entries.len() >= MAX_APPLY_ARCHIVE_FILES || total_raw.saturating_add(size) > MAX_APPLY_ARCHIVE_RAW_BYTES {
                 return Err("archive exceeds 5,000 files or 512 MiB extracted limit".into());
@@ -2279,7 +2391,7 @@ fn parse_tar_gz_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String
             total_raw += size;
             entries.push(ArchiveEntry { rel_path: norm, data });
         } else {
-            // 디렉터리('5')나 PAX 확장('x'/'g') 등은 본문을 건너뜁니다.
+            // 디렉터리('5')나 글로벌 PAX('g') 등은 본문을 건너뜁니다.
             let mut to_skip = size + pad as u64;
             let mut sink = [0u8; 4096];
             while to_skip > 0 {
@@ -2926,11 +3038,23 @@ fn handle_http_connection(
         auth_header,
         session_id: req_session_id,
         content_length,
+        has_transfer_encoding,
         upload_offset,
         upload_final,
+        body_prefix,
     } = head;
     // 유효한 요청 헤더 수신 후에는 대용량 스트리밍을 위해 읽기 타임아웃을 120초로 확장합니다.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+
+    if has_transfer_encoding {
+        let _ = write_http_response(
+            &mut stream,
+            "411 Length Required",
+            "application/json",
+            r#"{"error":"Transfer-Encoding is not supported; send Content-Length"}"#,
+        );
+        return;
+    }
 
     if method == "OPTIONS" {
         let _ = write_http_response(&mut stream, "204 No Content", "text/plain", "");
@@ -3007,10 +3131,12 @@ fn handle_http_connection(
         };
         let mut buf = [0u8; 64 * 1024];
         let mut remaining = content_length;
+        let mut body_reader = io::Cursor::new(body_prefix).chain(&mut stream);
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
-            match stream.read(&mut buf[..want]) {
+            match body_reader.read(&mut buf[..want]) {
                 Ok(0) => {
+                    drop(body_reader);
                     drop(out);
                     let _ = fs::remove_file(&tmp_archive);
                     let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"unexpected EOF before Content-Length completed"}"#);
@@ -3018,6 +3144,7 @@ fn handle_http_connection(
                 }
                 Ok(n) => {
                     if let Err(e) = out.write_all(&buf[..n]) {
+                        drop(body_reader);
                         drop(out);
                         let _ = fs::remove_file(&tmp_archive);
                         let err_body = serde_json::json!({"error": format!("temp write failed: {e}")}).to_string();
@@ -3027,6 +3154,7 @@ fn handle_http_connection(
                     remaining -= n as u64;
                 }
                 Err(e) => {
+                    drop(body_reader);
                     drop(out);
                     let _ = fs::remove_file(&tmp_archive);
                     let err_body = serde_json::json!({"error": format!("read failed: {e}")}).to_string();
@@ -3035,6 +3163,7 @@ fn handle_http_connection(
                 }
             }
         }
+        drop(body_reader);
         drop(out);
 
         let job_id = format!("job-{}", &token[..token.len().min(12)]);
@@ -3120,7 +3249,11 @@ fn handle_http_connection(
             );
             return;
         };
-        match stream_http_upload(&mut stream, content_length, upload_offset, upload_final, &ticket) {
+        let upload_res = {
+            let mut body_reader = io::Cursor::new(body_prefix).chain(&mut stream);
+            stream_http_upload(&mut body_reader, content_length, upload_offset, upload_final, &ticket)
+        };
+        match upload_res {
             Ok(UploadOutcome::Partial { received_bytes }) => {
                 let ok_body = serde_json::json!({
                     "ok": true,
@@ -3244,9 +3377,13 @@ fn handle_http_connection(
         return;
     }
     let mut body = vec![0u8; content_length as usize];
-    if content_length > 0 && stream.read_exact(&mut body).is_err() {
-        let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"incomplete body"}"#);
-        return;
+    if content_length > 0 {
+        let mut body_reader = io::Cursor::new(body_prefix).chain(&mut stream);
+        if body_reader.read_exact(&mut body).is_err() {
+            drop(body_reader);
+            let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", r#"{"error":"incomplete body"}"#);
+            return;
+        }
     }
 
     let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body) else {
@@ -3378,11 +3515,20 @@ fn handle_http_connection(
             drop(guard);
             let is_status_call = json_val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
                 && json_val.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_status");
-            // delivery == "auto"에서 2 MiB 인라인 한도를 초과하면 자동으로 1 GiB 디스크 스트리밍 URL로 폴백합니다.
-            let final_reply = if is_archive_call
+            // delivery == "auto"에서 2 MiB 인라인 한도 초과 오류(`isError: true`)일 때만 1 GiB 디스크 스트리밍 URL로 폴백합니다.
+            let is_archive_limit_err = is_archive_call
                 && archive_delivery == "auto"
-                && (reply.contains("exceeds") || reply.contains("archive budget exceeded"))
-            {
+                && serde_json::from_str::<serde_json::Value>(&reply)
+                    .ok()
+                    .is_some_and(|v| {
+                        v.pointer("/result/isError").and_then(|b| b.as_bool()) == Some(true)
+                            && v.pointer("/result/content/0/text")
+                                .and_then(|t| t.as_str())
+                                .is_some_and(|t| {
+                                    t.contains("exceeds") || t.contains("archive budget exceeded")
+                                })
+                    });
+            let final_reply = if is_archive_limit_err {
                 build_url_archive_rpc_reply(&json_val, status, downloads).unwrap_or(reply)
             } else if is_status_call {
                 enrich_status_reply_with_jobs(&reply, jobs).unwrap_or(reply)
@@ -3423,27 +3569,32 @@ fn handle_http_connection(
     }
 }
 
-// HTTP/1.1 요청 라인과 헤더(Authorization/Content-Length/X-Upload-Offset/X-Upload-Final)만 크기 제한 내에서 읽습니다.
-// 본문은 라우트에 따라 /mcp(최대 4 MiB) 또는 /upload·/apply-archive(스트리밍)에서 별도로 소비합니다.
-fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
-    let mut header_buf = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    while !header_buf.ends_with(b"\r\n\r\n") {
-        if header_buf.len() >= MAX_HTTP_HEADER_BYTES {
+// HTTP/1.1 요청 라인과 헤더(Authorization/Content-Length/Transfer-Encoding/X-Upload-Offset/X-Upload-Final)를 청크 버퍼로 읽습니다.
+// 헤더 뒤에 함께 읽힌 본문 앞부분은 `body_prefix`로 반환해 호출자가 `Read::chain`으로 이어 읽습니다.
+fn read_http_head(stream: &mut impl Read) -> Result<HttpHead, String> {
+    let mut raw_buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw_buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err("header too large".into());
         }
-        let _n = match stream.read(&mut byte) {
-            Ok(0) if header_buf.is_empty() => return Err("idle eof".into()),
+        let max_read = (MAX_HTTP_HEADER_BYTES - raw_buf.len()).min(chunk.len());
+        let n = match stream.read(&mut chunk[..max_read]) {
+            Ok(0) if raw_buf.is_empty() => return Err("idle eof".into()),
             Ok(0) => return Err("unexpected eof".into()),
             Ok(n) => n,
-            Err(e) if header_buf.is_empty() && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+            Err(e) if raw_buf.is_empty() && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
                 return Err("idle eof".into());
             }
             Err(e) => return Err(e.to_string()),
         };
-        header_buf.push(byte[0]);
-    }
-    let header_str = std::str::from_utf8(&header_buf).map_err(|_| "non-utf8 header".to_owned())?;
+        raw_buf.extend_from_slice(&chunk[..n]);
+    };
+    let body_prefix = raw_buf.split_off(header_end);
+    let header_str = std::str::from_utf8(&raw_buf).map_err(|_| "non-utf8 header".to_owned())?;
     let mut lines = header_str.split("\r\n");
     let request_line = lines.next().ok_or("missing request line")?;
     let mut parts = request_line.split_whitespace();
@@ -3452,6 +3603,7 @@ fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
     let path = raw_target.split('?').next().unwrap_or(raw_target).to_owned();
 
     let mut content_length = 0u64;
+    let mut has_transfer_encoding = false;
     let mut auth_header = None;
     let mut session_id = None;
     let mut upload_offset = None;
@@ -3463,6 +3615,8 @@ fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse::<u64>().map_err(|_| "invalid content-length")?;
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(v.trim().to_owned());
             } else if k.eq_ignore_ascii_case("mcp-session-id") {
@@ -3483,8 +3637,10 @@ fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
         auth_header,
         session_id,
         content_length,
+        has_transfer_encoding,
         upload_offset,
         upload_final,
+        body_prefix,
     })
 }
 
@@ -3905,5 +4061,108 @@ mod tests {
         assert_eq!(parsed["result"]["serverInfo"]["name"], "desktop-workspace-mcp");
         assert_eq!(short_session_tag(Some("a1b2c3d4e5f6")), "[#a1b2c3] ");
         assert_eq!(short_session_tag(None), "");
+    }
+
+    #[test]
+    fn host_path_confinement_blocks_drive_prefix_git_ads_and_reserved_names() {
+        let base = std::env::temp_dir().join(format!(
+            "wmcp-path-sec-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        for bad in [
+            "D:/evil.txt",
+            "C:",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            "file.txt:ads",
+            "sub/CON.txt",
+            "sub/NUL",
+            "trailing.",
+            "trailing ",
+        ] {
+            assert!(
+                resolve_confined_host_path(&base, bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        assert!(resolve_confined_host_path(&base, "assets/image_001.png").is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_http_head_preserves_body_prefix_and_flags_transfer_encoding() {
+        let raw = b"PUT /upload/abc HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
+        let mut cursor = io::Cursor::new(&raw[..]);
+        let head = read_http_head(&mut cursor).unwrap();
+        assert_eq!(head.method, "PUT");
+        assert_eq!(head.path, "/upload/abc");
+        assert_eq!(head.content_length, 5);
+        assert!(!head.has_transfer_encoding);
+        let mut body = Vec::new();
+        io::Cursor::new(head.body_prefix)
+            .chain(cursor)
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, b"hello");
+
+        let chunked = b"PUT /upload/abc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let head2 = read_http_head(&mut io::Cursor::new(&chunked[..])).unwrap();
+        assert!(head2.has_transfer_encoding);
+    }
+
+    #[test]
+    fn parse_tar_gz_supports_pax_extended_long_paths() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let long_path = format!("deep/{}/final_image.png", "segment_0123456789".repeat(7));
+        assert!(long_path.len() > 120);
+
+        let mut tar_bytes = Vec::new();
+        // PAX record: "<len> path=<long_path>\n"
+        let payload_suffix = format!(" path={long_path}\n");
+        let mut rec_len = payload_suffix.len() + 2;
+        loop {
+            let s = format!("{rec_len}{payload_suffix}");
+            if s.len() == rec_len {
+                let mut hdr = [0u8; 512];
+                hdr[0..7].copy_from_slice(b"PaxHead");
+                let sz = format!("{:011o}\0", s.len());
+                hdr[124..136].copy_from_slice(sz.as_bytes());
+                hdr[156] = b'x';
+                tar_bytes.extend_from_slice(&hdr);
+                tar_bytes.extend_from_slice(s.as_bytes());
+                let pad = (512 - (s.len() % 512)) % 512;
+                tar_bytes.extend(std::iter::repeat_n(0u8, pad));
+                break;
+            }
+            rec_len = s.len();
+        }
+        // Regular file entry following PAX header
+        let body = b"PNGDATA";
+        let mut fhdr = [0u8; 512];
+        fhdr[0..9].copy_from_slice(b"truncated");
+        let fsz = format!("{:011o}\0", body.len());
+        fhdr[124..136].copy_from_slice(fsz.as_bytes());
+        fhdr[156] = b'0';
+        tar_bytes.extend_from_slice(&fhdr);
+        tar_bytes.extend_from_slice(body);
+        tar_bytes.extend(std::iter::repeat_n(0u8, 512 - body.len()));
+        tar_bytes.extend(std::iter::repeat_n(0u8, 1024));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "wmcp-pax-{}.tar.gz",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut enc = GzEncoder::new(File::create(&tmp).unwrap(), Compression::fast());
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap();
+
+        let entries = parse_tar_gz_entries(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, long_path);
+        assert_eq!(entries[0].data, body);
     }
 }

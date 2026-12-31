@@ -122,6 +122,25 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { throw "코어 단위 테스트 실패 (exit=$LASTEXITCODE)" }
     cargo +stable-x86_64-pc-windows-msvc test --manifest-path desktop\Cargo.toml --lib --quiet
     if ($LASTEXITCODE -ne 0) { throw "데스크톱 단위 테스트 실패 (exit=$LASTEXITCODE)" }
+
+    # Linux 컨테이너(container::*) 단위 테스트도 musl 크로스 빌드 후 WSL에서 실행합니다.
+    $wslList = (wsl -l -q 2>$null) -replace "`0", '' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notlike 'docker-desktop*' }
+    $distro = $wslList | Select-Object -First 1
+    if ($distro) {
+        $prevTarget = $env:CARGO_TARGET_DIR
+        $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = 'rust-lld'
+        $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = '-C linker-flavor=ld.lld -C target-feature=+crt-static'
+        $env:CARGO_TARGET_DIR = Join-Path $root '.tools\target-musl'
+        cargo +stable-x86_64-pc-windows-msvc test --lib --target x86_64-unknown-linux-musl --no-run --quiet
+        $muslBuildExit = $LASTEXITCODE
+        $env:CARGO_TARGET_DIR = $prevTarget
+        if ($muslBuildExit -ne 0) { throw "Linux 컨테이너 테스트 빌드 실패 (exit=$muslBuildExit)" }
+        $bin = (Get-ChildItem (Join-Path $root '.tools\target-musl\x86_64-unknown-linux-musl\debug') -Recurse -File -Filter 'workspace_mcp-*' | Where-Object { $_.Extension -eq '' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+        if (-not $bin) { throw "Linux 컨테이너 테스트 바이너리를 찾을 수 없습니다." }
+        $wslBin = '/mnt/' + $bin.Substring(0, 1).ToLowerInvariant() + ($bin.Substring(2) -replace '\\', '/')
+        wsl -d $distro -- $wslBin --quiet
+        if ($LASTEXITCODE -ne 0) { throw "Linux 컨테이너 단위 테스트 실패 (exit=$LASTEXITCODE)" }
+    }
 }
 
 Write-Host '[3/3] desktop-workspace-mcp.exe 릴리즈 빌드 중...' -ForegroundColor Cyan

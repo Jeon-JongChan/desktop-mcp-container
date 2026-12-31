@@ -1585,9 +1585,40 @@ impl FileAccess {
                 &mut truncated,
             )?;
         }
+        // 정렬된 (path, kind, sha256) 목록으로 결정적 트리 해시(treeSha256)를 계산합니다.
+        let mut digest_rows: Vec<(String, String, String)> = items
+            .iter()
+            .map(|it| {
+                (
+                    it["path"].as_str().unwrap_or("").to_owned(),
+                    it["kind"].as_str().unwrap_or("").to_owned(),
+                    it["sha256"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        digest_rows.sort();
+        use sha2::Digest as _;
+        let mut tree_hasher = sha2::Sha256::new();
+        for (p, k, s) in &digest_rows {
+            tree_hasher.update(p.as_bytes());
+            tree_hasher.update(b"\0");
+            tree_hasher.update(k.as_bytes());
+            tree_hasher.update(b"\0");
+            tree_hasher.update(s.as_bytes());
+            tree_hasher.update(b"\n");
+        }
+        let tree_sha = {
+            let mut hex = String::with_capacity(64);
+            for b in tree_hasher.finalize() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        };
         Ok(serde_json::json!({
             "count": items.len(),
             "truncated": truncated,
+            "treeSha256": tree_sha,
             "entries": items
         }))
     }
@@ -2827,10 +2858,11 @@ mod tests {
         let op = t.ops(false);
         fs::write(t.root.join("visible"), "").unwrap();
         for n in 1..MAX_ENTRIES {
-            fs::write(t.root.join(format!(".hidden-{n}")), "").unwrap();
+            // portable_name이 필터링하는 내부 스테이징 이름도 256개 스캔 한도에 포함되어야 합니다.
+            fs::write(t.root.join(format!(".workspace-mcp-stage-{n}")), "").unwrap();
         }
         assert_eq!(op.list(".").unwrap(), ["visible"]);
-        fs::write(t.root.join(".one-more"), "").unwrap();
+        fs::write(t.root.join(".workspace-mcp-stage-overflow"), "").unwrap();
         assert!(op.list(".").unwrap_err().contains("256"));
     }
 

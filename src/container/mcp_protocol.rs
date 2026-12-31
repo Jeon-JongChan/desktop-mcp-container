@@ -369,7 +369,7 @@ impl Tool {
                        "expected_sha256":expected_sha.clone()}),
                 vec!["path","old_text","new_text"]),
             Self::Upload => (
-                "Upload a binary or large file into an RW workspace. Use delivery='url' (default on remote tunnels) to get a 10-minute HTTPS PUT/POST upload URL supporting up to 1 GiB streaming (with optional chunked X-Upload-Offset/X-Upload-Final), or delivery='inline' with 'base64' up to 2 MiB.",
+                "Upload a binary or large file into an RW workspace. Use delivery='url' (default on remote tunnels) to get a 10-minute HTTPS PUT/POST upload URL supporting up to 1 GiB streaming (with optional chunked X-Upload-Offset/X-Upload-Final) — this uses a separate path and does NOT consume the 32 MiB session text write budget — or delivery='inline' with 'base64' up to 2 MiB.",
                 json!({"path":path,
                        "mode":{"type":"string","enum":["create","replace"],"default":"create","description":"create refuses overwriting an existing file; replace overwrites an existing file."},
                        "delivery":{"type":"string","enum":["url","inline"],"default":"url","description":"'url' issues a streaming HTTPS upload URL (up to 1 GiB); 'inline' writes base64 bytes directly (up to 2 MiB)."},
@@ -383,7 +383,7 @@ impl Tool {
                        "idempotency_key":{"type":"string","maxLength":128,"description":"Optional deduplication key; retries return the cached result without re-applying."}}),
                 vec!["operations"]),
             Self::ApplyArchive => (
-                "Request a 10-minute HTTPS upload URL (remote tunnel) to apply a .tar.gz or .zip archive of many files in one shot with dry_run, expected_hashes conflict check, automatic post-apply SHA-256 verification (appliedHashes / expected_post_hashes), automatic backup, automatic rollback on error, and async job_id tracking.",
+                "Request a 10-minute HTTPS upload URL (remote tunnel) to apply a .tar.gz or .zip archive of many files in one shot (up to 256 MiB compressed / 512 MiB extracted per request; does NOT consume the 32 MiB session text write budget) with dry_run, expected_hashes conflict check, automatic post-apply SHA-256 verification (appliedHashes / expected_post_hashes), automatic backup, automatic rollback on error, and async job_id tracking.",
                 json!({"format":{"type":"string","enum":["tar.gz","zip"],"default":"zip","description":"Archive format to upload ('zip' or 'tar.gz')."},
                        "dry_run":{"type":"boolean","default":false,"description":"When true, validates archive entries and expected_hashes without writing files."},
                        "expected_hashes":{"type":"object","description":"Optional pre-apply optimistic lock map of relative path -> expected 64-hex SHA-256 (or '' for must-not-exist)."},
@@ -589,6 +589,8 @@ impl Tool {
                     "writtenBytes": limits.written_bytes,
                     "remainingWriteBytes": MAX_SESSION_WRITE_BYTES.saturating_sub(limits.written_bytes),
                     "maxSessionWriteBytes": MAX_SESSION_WRITE_BYTES,
+                    "byteBudgetAppliesTo": ["workspace_write", "workspace_patch"],
+                    "byteBudgetExcludedTools": ["workspace_upload", "workspace_apply_archive"],
                     "maxCallsPerSecond": MAX_CALLS_PER_SECOND
                 },
                 "limits": {
@@ -596,6 +598,7 @@ impl Tool {
                     "maxManifestEntries": crate::container::file_access::MAX_MANIFEST_ENTRIES,
                     "maxArchiveInlineGzBytes": crate::container::file_access::MAX_ARCHIVE_INLINE_GZ_BYTES,
                     "maxApplyArchiveBytes": 256u64 * 1024 * 1024,
+                    "maxApplyArchiveRawBytes": 512u64 * 1024 * 1024,
                     "maxApplyArchiveFiles": 5000usize,
                     "maxUploadBytes": 1024u64 * 1024 * 1024
                 },
@@ -618,7 +621,9 @@ impl Tool {
                 );
             }
             if limits.writes >= MAX_SESSION_WRITES {
-                return Err("Session write budget exceeded (64 successful mutations).".into());
+                return Err(format!(
+                    "Session write budget exceeded ({MAX_SESSION_WRITES} successful mutations)."
+                ));
             }
             fs.move_file(from, to)?;
             limits.writes += 1;
@@ -700,7 +705,7 @@ impl Tool {
                 let inline_limit = crate::container::file_access::MAX_ARCHIVE_INLINE_GZ_BYTES;
                 if requested == "inline" && gz.len() > inline_limit {
                     return Err(format!(
-                        "compressed archive ({} bytes) exceeds 2 MiB inline limit; retry with delivery='url' (supports up to 32 MiB) or narrow 'path'",
+                        "compressed archive ({} bytes) exceeds 2 MiB inline limit; retry with delivery='url' (supports up to 1 GiB) or narrow 'path'",
                         gz.len()
                     ));
                 }
@@ -1109,7 +1114,7 @@ fn serve_session<R: BufRead, W: Write>(
     loop {
         let response = match next_frame(&mut reader, &mut line)? {
             Frame::Eof => return Ok(()),
-            Frame::TooLarge => Some(rpc_error(&Value::Null, -32600, "Message exceeds 512 KiB")),
+            Frame::TooLarge => Some(rpc_error(&Value::Null, -32600, "Message exceeds 4 MiB")),
             Frame::Unterminated => Some(rpc_error(
                 &Value::Null,
                 -32700,
@@ -1802,5 +1807,61 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| e["path"] == "build/out.txt"));
+    }
+
+    #[test]
+    fn status_and_tool_descriptions_clarify_large_upload_budget_scope() {
+        let f = Fixture::new(true);
+        let rows = [row(&f, A, "proj", true)];
+        let res = run_profile(
+            &rows,
+            vec![
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+                scoped_tool(2, "workspace_status", A, json!({})),
+            ],
+        );
+
+        let tools = res[0]["result"]["tools"].as_array().unwrap();
+        let upload_desc = tools
+            .iter()
+            .find(|t| t["name"] == "workspace_upload")
+            .and_then(|t| t["description"].as_str())
+            .unwrap();
+        let archive_desc = tools
+            .iter()
+            .find(|t| t["name"] == "workspace_apply_archive")
+            .and_then(|t| t["description"].as_str())
+            .unwrap();
+        assert!(
+            upload_desc.contains("32 MiB"),
+            "workspace_upload description should state it does not consume the 32 MiB text write budget"
+        );
+        assert!(
+            archive_desc.contains("32 MiB"),
+            "workspace_apply_archive description should state it does not consume the 32 MiB text write budget"
+        );
+
+        let st: Value = serde_json::from_str(out_text(&res[1])).unwrap();
+        assert_eq!(
+            st["budget"]["byteBudgetAppliesTo"],
+            json!(["workspace_write", "workspace_patch"])
+        );
+        assert_eq!(
+            st["budget"]["byteBudgetExcludedTools"],
+            json!(["workspace_upload", "workspace_apply_archive"])
+        );
+        assert_eq!(st["limits"]["maxApplyArchiveRawBytes"], 512u64 * 1024 * 1024);
+
+        // hash_manifest가 트리 전체 요약 해시(treeSha256)를 일관되게 계산하고 변경 시 달라지는지 검증
+        fs::write(f.path.join("a.txt"), "hello").unwrap();
+        let hm1_res = run_profile(&rows, vec![scoped_tool(3, "workspace_hash_manifest", A, json!({}))]);
+        let hm1: Value = serde_json::from_str(out_text(&hm1_res[0])).unwrap();
+        let tree1 = hm1["treeSha256"].as_str().unwrap().to_owned();
+        assert_eq!(tree1.len(), 64);
+        fs::write(f.path.join("a.txt"), "world").unwrap();
+        let hm2_res = run_profile(&rows, vec![scoped_tool(4, "workspace_hash_manifest", A, json!({}))]);
+        let hm2: Value = serde_json::from_str(out_text(&hm2_res[0])).unwrap();
+        let tree2 = hm2["treeSha256"].as_str().unwrap().to_owned();
+        assert_ne!(tree1, tree2);
     }
 }

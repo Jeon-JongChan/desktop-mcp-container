@@ -88,7 +88,8 @@ fn check_spelling(raw: &str, windows: bool) -> Result<()> {
                 base.strip_prefix(p).is_some_and(|n| {
                     matches!(
                         n,
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "쨔" | "짼" | "쨀"
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                            | "\u{00B9}" | "\u{00B2}" | "\u{00B3}"
                     )
                 })
             });

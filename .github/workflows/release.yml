@@ -1,6 +1,8 @@
-# Desktop-Workspace-mcp CI 및 자동 릴리즈 워크플로우
-# - main 푸시 / PR: Linux·Windows 테스트 및 단일 실행 파일 빌드 검증
-# - v* 태그 푸시 또는 수동 실행(release_tag 입력): GitHub Release 자동 생성 및 .exe/.sha256 첨부
+# Desktop-Workspace-mcp CI 및 Cargo.toml 버전 기반 자동 태깅·릴리즈 워크플로우
+# - main 푸시: Cargo.toml 버전(vX.Y.Z)에 해당하는 태그가 아직 없으면 테스트·빌드 후 자동 태깅 및 GitHub Release 발행
+#   (이미 존재하는 버전이면 CI 빌드·테스트만 수행)
+# - PR: Linux·Windows 테스트 및 단일 실행 파일 빌드 검증만 수행
+# - v* 태그 푸시 / workflow_dispatch: 해당 태그 또는 현재 Cargo.toml 버전으로 실행
 name: Build & Release
 
 on:
@@ -10,24 +12,78 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: '릴리즈 태그(예: v0.2.1). 비워두면 빌드 및 아티팩트 업로드만 실행합니다.'
-        required: false
-        default: ''
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # 0단계: Cargo.toml 버전과 기존 git 태그를 비교해 자동 릴리즈 여부를 결정합니다.
+  prepare-release:
+    name: Check Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Checkout repository with tags
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine release tag from Cargo.toml
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          def read_ver(path):
+              m = re.search(r'^version\s*=\s*"([^"]+)"', open(path, encoding="utf-8").read(), re.M)
+              assert m, f"version not found in {path}"
+              return m.group(1)
+
+          def emit(should_release, tag):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"should_release={'true' if should_release else 'false'}\n")
+                  f.write(f"tag={tag}\n")
+              print(f"Release plan: should_release={should_release}, tag={tag}")
+
+          root_ver = read_ver("Cargo.toml")
+          desktop_ver = read_ver("desktop/Cargo.toml")
+          if root_ver != desktop_ver:
+              raise SystemExit(
+                  f"Cargo.toml({root_ver})과 desktop/Cargo.toml({desktop_ver})의 버전이 일치하지 않습니다."
+              )
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              emit(True, os.environ["GITHUB_REF_NAME"])
+              raise SystemExit(0)
+
+          if os.environ["EVENT_NAME"] == "pull_request":
+              emit(False, "")
+              raise SystemExit(0)
+
+          tag = f"v{desktop_ver}"
+          exists = subprocess.run(
+              ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          ).returncode == 0
+          emit(not exists, "" if exists else tag)
+          PY
+
   # 1단계: Linux musl 정적 MCP 서버 빌드, 컨테이너 단위 테스트, 초경량 WSL2 rootfs 패키징
   build-linux:
     name: Linux Sandbox Server & Rootfs
+    needs: prepare-release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -87,7 +143,7 @@ jobs:
   # 2단계: Windows 단위 테스트, 내장 cloudflared 준비, 단일 desktop-workspace-mcp.exe 릴리즈 빌드
   build-windows:
     name: Windows Single Executable
-    needs: build-linux
+    needs: [prepare-release, build-linux]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -204,11 +260,11 @@ jobs:
           name: desktop-workspace-mcp-windows-x64
           path: dist/
 
-  # 3단계: v* 태그 푸시 또는 수동 릴리즈 태그 입력 시 GitHub Release 자동 발행
+  # 3단계: 테스트·빌드 통과 시 Cargo.toml 버전으로 자동 태깅 및 GitHub Release 발행
   release:
     name: Publish GitHub Release
-    needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: [prepare-release, build-windows]
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -226,17 +282,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="${INPUT_TAG}"
-          fi
-
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "유효하지 않은 릴리즈 태그 형식입니다: $TAG (예: v0.2.1)" >&2
+            echo "유효하지 않은 릴리즈 태그 형식입니다: $TAG (예: v0.2.2)" >&2
             exit 1
           fi
 

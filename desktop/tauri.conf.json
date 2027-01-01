@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Desktop-Workspace-mcp",
-  "version": "0.2.1",
   "identifier": "io.desktop-workspace-mcp.app",
   "build": { "frontendDist": "./ui" },
   "app": {

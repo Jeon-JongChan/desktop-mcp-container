@@ -81,6 +81,7 @@ impl Backend for TestBackend {
         Ok(Observed {
             running: r.is_some(),
             revision: r,
+            container: r.map(|_| "WSL2 · Ubuntu-24.04".into()),
             uncertain: false,
         })
     }
@@ -314,18 +315,31 @@ fn no_healthy_state_for_unknown_mismatched_or_old_container() {
             Ok(Observed {
                 running: false,
                 revision: None,
+                container: None,
                 uncertain: true
             })
         )
         .phase,
         "error"
     );
+    let running_ok = runtime(
+        &p,
+        Ok(Observed {
+            running: true,
+            revision: Some(1),
+            container: Some("WSL2 · Ubuntu-24.04".into()),
+            uncertain: false,
+        }),
+    );
+    assert_eq!(running_ok.phase, "running");
+    assert_eq!(running_ok.container.as_deref(), Some("WSL2 · Ubuntu-24.04"));
     assert_eq!(
         runtime(
             &p,
             Ok(Observed {
                 running: true,
                 revision: Some(2),
+                container: Some("WSL2 · Ubuntu-24.04".into()),
                 uncertain: false
             })
         )
@@ -339,6 +353,7 @@ fn no_healthy_state_for_unknown_mismatched_or_old_container() {
             Ok(Observed {
                 running: true,
                 revision: Some(1),
+                container: Some("WSL2 · Ubuntu-24.04".into()),
                 uncertain: false
             })
         )

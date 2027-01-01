@@ -42,6 +42,7 @@ type Result<T> = std::result::Result<T, String>;
 pub struct ContainerStatus {
     pub running: bool,
     pub active_revision: Option<u64>,
+    pub container: Option<String>,
     pub message: Option<String>,
 }
 
@@ -176,13 +177,17 @@ pub fn check_container_status() -> Result<ContainerStatus> {
         return Ok(ContainerStatus {
             running: false,
             active_revision: None,
+            container: None,
             message: None,
         });
     };
     if is_pid_alive(receipt.pid) {
+        let distro = receipt.distro.trim();
+        let container = (!distro.is_empty()).then(|| format!("WSL2 · {distro}"));
         Ok(ContainerStatus {
             running: true,
             active_revision: Some(receipt.revision),
+            container,
             message: None,
         })
     } else {
@@ -190,6 +195,7 @@ pub fn check_container_status() -> Result<ContainerStatus> {
         Ok(ContainerStatus {
             running: false,
             active_revision: None,
+            container: None,
             message: None,
         })
     }

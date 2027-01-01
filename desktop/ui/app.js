@@ -85,6 +85,7 @@
       || !list(value.folders) || !list(value.applied) || (value.draftWarning != null && !string(value.draftWarning)) || !isObject(value.runtime)
       || !phases.has(value.runtime.phase) || typeof value.runtime.enabled !== "boolean"
       || !string(value.runtime.detail) || !(value.runtime.revision === null || num(value.runtime.revision))
+      || !(value.runtime.container === null || string(value.runtime.container))
       || !(value.clientConfig === null || (isObject(value.clientConfig) && string(value.clientConfig.command)
         && value.clientConfig.command.length > 0 && Array.isArray(value.clientConfig.args) && value.clientConfig.args.every(string)))
       || !Array.isArray(value.events) || !value.events.every((e) => isObject(e) && num(e.time) && string(e.action))
@@ -292,7 +293,8 @@
     const dotColor = !reported ? "" : phase === "running" && kind === "active" ? "green" : phase === "error" ? "red" : phase !== "stopped" ? "amber" : "";
     $("runtime-dot").className = "state-dot" + (dotColor ? " " + dotColor : "");
     const detail = reported && s.runtime.detail ? errorMessage(s.runtime.detail) : t("ws.waitingNative");
-    setText("server-note", detail);
+    const container = reported && s.runtime.container ? s.runtime.container : "";
+    setText("server-note", container ? `${container} — ${detail}` : detail);
     setText("arm-hint", !fresh ? t("ws.connSub") : phase === "error" ? t("arm.hintError")
       : s.runtime.enabled ? t("arm.hintAllowed")
       : s.applied.length ? t("arm.hintReady", { n: s.applied.length }) : t("arm.hintEmpty"));

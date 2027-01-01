@@ -147,6 +147,7 @@ impl Draft {
 pub struct Observed {
     pub running: bool,
     pub revision: Option<u64>,
+    pub container: Option<String>,
     pub uncertain: bool,
 }
 /// The only adapter touching settings or the container. Tests inject a bounded
@@ -217,6 +218,7 @@ impl Backend for Native {
         Ok(Observed {
             running: s.running,
             revision: s.active_revision,
+            container: s.container,
             uncertain: s.message.is_some(),
         })
     }
@@ -266,6 +268,7 @@ pub struct Runtime {
     pub phase: &'static str,
     pub detail: &'static str,
     pub revision: Option<u64>,
+    pub container: Option<String>,
     pub enabled: bool,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -289,23 +292,32 @@ pub struct Snapshot {
     pub draft_warning: Option<&'static str>,
 }
 fn runtime(p: &Profile, s: Result<Observed>) -> Runtime {
-    let (phase, detail, revision) = match s {
-        Ok(v) if !v.uncertain && v.running && p.enabled && v.revision == Some(p.revision) => {
-            ("running", language::text("mgr.rt_running"), v.revision)
-        }
-        Ok(v) if v.running => ("error", language::text("mgr.rt_mismatch"), v.revision),
+    let (phase, detail, revision, container) = match s {
+        Ok(v) if !v.uncertain && v.running && p.enabled && v.revision == Some(p.revision) => (
+            "running",
+            language::text("mgr.rt_running"),
+            v.revision,
+            v.container,
+        ),
+        Ok(v) if v.running => (
+            "error",
+            language::text("mgr.rt_mismatch"),
+            v.revision,
+            v.container,
+        ),
         Ok(v) if !v.uncertain && !v.running && p.enabled => {
-            ("armed", language::text("mgr.rt_armed"), None)
+            ("armed", language::text("mgr.rt_armed"), None, None)
         }
         Ok(v) if !v.uncertain && !v.running && !p.enabled => {
-            ("stopped", language::text("mgr.rt_stopped"), None)
+            ("stopped", language::text("mgr.rt_stopped"), None, None)
         }
-        _ => ("error", status_err(), None),
+        _ => ("error", status_err(), None, None),
     };
     Runtime {
         phase,
         detail,
         revision,
+        container,
         enabled: p.enabled,
     }
 }

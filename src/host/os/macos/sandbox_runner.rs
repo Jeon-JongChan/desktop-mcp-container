@@ -10,6 +10,7 @@ pub use crate::host::folder_guard::{verify_folder, verify_profile};
 pub struct ContainerStatus {
     pub running: bool,
     pub active_revision: Option<u64>,
+    pub container: Option<String>,
     pub message: Option<String>,
 }
 
@@ -23,6 +24,7 @@ pub fn check_container_status() -> Result<ContainerStatus, String> {
     Ok(ContainerStatus {
         running: false,
         active_revision: None,
+        container: None,
         message: None,
     })
 }

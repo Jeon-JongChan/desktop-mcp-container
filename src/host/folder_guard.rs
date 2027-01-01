@@ -540,13 +540,20 @@ fn no_nested_mount(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub const MAX_WORKSPACE_ENTRIES: usize = 50_000;
+
+/// 호스트와 관리자가 같은 기준으로 항목 수 초과 오류를 식별합니다.
+pub fn workspace_entry_limit_error() -> String {
+    format!("a workspace exceeds {MAX_WORKSPACE_ENTRIES} entries; choose a smaller folder")
+}
+
+/// 명령줄에서 선택한 단일 폴더에도 프로필과 같은 검사를 적용합니다.
 pub(crate) fn scan_workspace_tree(root: &Path) -> Result<()> {
-    scan_workspace_tree_count(root, &mut 0)
+    scan_root(root, &[])
 }
-fn scan_workspace_tree_count(root: &Path, count: &mut usize) -> Result<()> {
-    scan_roots(root, count, &[])
-}
-fn scan_roots(root: &Path, count: &mut usize, other_roots: &[String]) -> Result<()> {
+
+/// 폴더 하나의 전체 트리를 검사하고 다른 승인 폴더와의 물리적 중첩을 차단합니다.
+fn scan_root(root: &Path, other_roots: &[String]) -> Result<()> {
     #[cfg(target_os = "linux")]
     no_nested_mount(root)?;
     #[cfg(unix)]
@@ -557,6 +564,8 @@ fn scan_roots(root: &Path, count: &mut usize, other_roots: &[String]) -> Result<
         |dir: &Path| fs::read_dir(dir).map_err(|e| format!("cannot inspect entire workspace: {e}"));
     // One directory stream per level, rather than buffering a potentially
     // huge list of full paths on the host. Drop streams immediately on unwind.
+    // 다른 작업 폴더의 크기나 등록 순서가 이 폴더의 한도에 영향을 주지 않게 합니다.
+    let mut count = 0;
     let mut stack = vec![read_dir(root)?];
     while let Some(top) = stack.last_mut() {
         let Some(entry) = top.next() else {
@@ -564,11 +573,9 @@ fn scan_roots(root: &Path, count: &mut usize, other_roots: &[String]) -> Result<
             continue;
         };
         let path = entry.map_err(|e| e.to_string())?.path();
-        *count += 1;
-        if *count > 50_000 {
-            return Err(
-                "the selected folders together exceed 50000 entries; choose smaller dedicated folders".into(),
-            );
+        count += 1;
+        if count > MAX_WORKSPACE_ENTRIES {
+            return Err(workspace_entry_limit_error());
         }
         let m = fs::symlink_metadata(&path)
             .map_err(|e| format!("cannot inspect workspace entry: {e}"))?;
@@ -738,6 +745,7 @@ fn check_separate(roots: &[RootGrant]) -> Result<()> {
     }
     Ok(())
 }
+/// 활성 폴더의 경로와 신원을 확인하고 트리 검사 전후에 같은 디렉터리인지 검증합니다.
 pub(crate) fn prepare_roots(p: &Profile) -> Result<Vec<RootGrant>> {
     profile::validate(p)?;
     if p.workspaces.len() > 8 {
@@ -767,9 +775,8 @@ pub(crate) fn prepare_roots(p: &Profile) -> Result<Vec<RootGrant>> {
     }
     check_separate(&roots)?;
     let ids = roots.iter().map(|r| r.identity.clone()).collect::<Vec<_>>();
-    let mut count = 0;
     for r in &roots {
-        scan_roots(&r.path, &mut count, &ids)?;
+        scan_root(&r.path, &ids)?;
     }
     recheck_roots(&roots)?;
     Ok(roots)

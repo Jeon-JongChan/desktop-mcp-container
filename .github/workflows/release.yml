@@ -1,0 +1,258 @@
+# Desktop-Workspace-mcp CI 및 자동 릴리즈 워크플로우
+# - main 푸시 / PR: Linux·Windows 테스트 및 단일 실행 파일 빌드 검증
+# - v* 태그 푸시 또는 수동 실행(release_tag 입력): GitHub Release 자동 생성 및 .exe/.sha256 첨부
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '릴리즈 태그(예: v0.2.1). 비워두면 빌드 및 아티팩트 업로드만 실행합니다.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  # 1단계: Linux musl 정적 MCP 서버 빌드, 컨테이너 단위 테스트, 초경량 WSL2 rootfs 패키징
+  build-linux:
+    name: Linux Sandbox Server & Rootfs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Linux container unit tests
+        run: cargo test --lib
+
+      - name: Build static Linux musl workspace-mcp-server
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C linker-flavor=ld.lld -C target-feature=+crt-static
+        run: cargo build --target x86_64-unknown-linux-musl --bin workspace-mcp-server --release
+
+      - name: Package embedded wsl-sandbox artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-musl/release/workspace-mcp-server"
+          OUT=".tools/.build/wsl-sandbox"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+
+          mkdir -p "$OUT"
+          # 압축 전 원본 서버 바이너리의 SHA-256과 gzip 압축본을 생성합니다.
+          gzip -9 -c "$BIN" > "$OUT/workspace-mcp-server.gz"
+          sha256sum "$BIN" | awk '{printf "%s", $1}' > "$OUT/workspace-mcp-server.sha256"
+
+          # WSL2 배포판이 없는 호스트용 초경량 rootfs 아카이브를 구성합니다.
+          mkdir -p "$TMP/proc" "$TMP/mnt" "$TMP/tmp" "$TMP/workspaces" "$TMP/workspace" "$TMP/etc"
+          chmod 1777 "$TMP/tmp"
+          printf 'root:x:0:0:root:/:/sbin/nologin\nnonroot:x:65532:65532:nonroot:/:/sbin/nologin\n' > "$TMP/etc/passwd"
+          printf 'root:x:0:\nnonroot:x:65532:\n' > "$TMP/etc/group"
+          cp "$BIN" "$TMP/workspace-mcp-server"
+          chmod 0755 "$TMP/workspace-mcp-server"
+
+          tar --numeric-owner --owner=0 --group=0 -czf "$OUT/wsl-rootfs.tar.gz" -C "$TMP" .
+          sha256sum "$OUT/wsl-rootfs.tar.gz" | awk '{printf "%s", $1}' > "$OUT/wsl-rootfs.sha256"
+
+          ls -lh "$OUT"
+
+      - name: Upload wsl-sandbox artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsl-sandbox
+          path: .tools/.build/wsl-sandbox
+          retention-days: 1
+
+  # 2단계: Windows 단위 테스트, 내장 cloudflared 준비, 단일 desktop-workspace-mcp.exe 릴리즈 빌드
+  build-windows:
+    name: Windows Single Executable
+    needs: build-linux
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop -> desktop/target
+
+      - name: Download wsl-sandbox artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wsl-sandbox
+          path: .tools/.build/wsl-sandbox
+
+      - name: Download and package embedded cloudflared
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cfDir = '.tools/.build/cloudflared'
+          New-Item -ItemType Directory -Force -Path $cfDir | Out-Null
+
+          $exePath = Join-Path $cfDir 'cloudflared-windows-amd64.exe'
+          $gzPath  = Join-Path $cfDir 'cloudflared-windows-amd64.exe.gz'
+          $shaPath = Join-Path $cfDir 'cloudflared.sha256'
+
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest `
+            -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' `
+            -OutFile $exePath
+
+          # build.rs 검증 규격에 맞춰 압축 전 원본 exe의 소문자 SHA-256과 gzip 아카이브를 생성합니다.
+          $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText($shaPath, $hash, [Text.UTF8Encoding]::new($false))
+
+          $inStream = [IO.File]::OpenRead($exePath)
+          try {
+            $outStream = [IO.File]::Create($gzPath)
+            try {
+              $gzStream = New-Object IO.Compression.GZipStream($outStream, [IO.Compression.CompressionLevel]::Optimal)
+              try {
+                $inStream.CopyTo($gzStream)
+              } finally {
+                $gzStream.Dispose()
+              }
+            } finally {
+              $outStream.Dispose()
+            }
+          } finally {
+            $inStream.Dispose()
+          }
+
+          # 내장 자산 누락으로 빈 껍데기 바이너리가 빌드되지 않도록 사전 검증합니다.
+          $required = @(
+            '.tools/.build/wsl-sandbox/workspace-mcp-server.gz',
+            '.tools/.build/wsl-sandbox/workspace-mcp-server.sha256',
+            '.tools/.build/wsl-sandbox/wsl-rootfs.tar.gz',
+            '.tools/.build/wsl-sandbox/wsl-rootfs.sha256',
+            $gzPath,
+            $shaPath
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "필수 내장 자산 누락: $f" }
+          }
+
+      - name: Run Windows unit tests
+        shell: pwsh
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path desktop/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release desktop-workspace-mcp.exe
+        shell: pwsh
+        run: |
+          cargo build --manifest-path desktop/Cargo.toml --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prepare release distribution and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $srcExe = 'desktop/target/release/desktop-workspace-mcp.exe'
+          if (-not (Test-Path $srcExe)) { throw "릴리즈 바이너리를 찾을 수 없습니다: $srcExe" }
+
+          # cloudflared + Linux 서버 내장 여부를 최소 크기(10MB)로 1차 검증합니다.
+          $size = (Get-Item $srcExe).Length
+          if ($size -lt 10MB) {
+            throw "빌드된 바이너리 크기($size bytes)가 비정상적으로 작습니다. 내장 자산 포함 여부를 확인하세요."
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $dstExe = 'dist/desktop-workspace-mcp.exe'
+          Copy-Item -Force $srcExe $dstExe
+
+          $sha = (Get-FileHash -Path $dstExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText(
+            'dist/desktop-workspace-mcp.exe.sha256',
+            "$sha  desktop-workspace-mcp.exe`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          Write-Host ("Built desktop-workspace-mcp.exe ({0:N2} MB, sha256={1})" -f ($size / 1MB), $sha)
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-workspace-mcp-windows-x64
+          path: dist/
+
+  # 3단계: v* 태그 푸시 또는 수동 릴리즈 태그 입력 시 GitHub Release 자동 발행
+  release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-workspace-mcp-windows-x64
+          path: dist
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "유효하지 않은 릴리즈 태그 형식입니다: $TAG (예: v0.2.1)" >&2
+            exit 1
+          fi
+
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/desktop-workspace-mcp.exe dist/desktop-workspace-mcp.exe.sha256 --clobber
+          else
+            gh release create "$TAG" \
+              dist/desktop-workspace-mcp.exe \
+              dist/desktop-workspace-mcp.exe.sha256 \
+              --title "$TAG" \
+              --target "$GITHUB_SHA" \
+              --generate-notes \
+              "${PRERELEASE_FLAG[@]}"
+          fi

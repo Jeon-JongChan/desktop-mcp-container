@@ -7,6 +7,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub(crate) const USAGE: &str = "Usage: desktop-workspace-mcp --profile-id default\n       desktop-workspace-mcp --workspace <absolute-directory> [--write]\n\
      Managed mode requires a locally approved, enabled profile and allows one client. Legacy mode is read-only unless --write is explicit.\n\
@@ -540,11 +541,12 @@ fn no_nested_mount(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub const MAX_WORKSPACE_ENTRIES: usize = 50_000;
+/// 한 폴더의 사전 검사가 계속 이어질 때 적용하는 시간 한도입니다.
+pub const WORKSPACE_SCAN_MINUTES: u64 = 5;
 
-/// 호스트와 관리자가 같은 기준으로 항목 수 초과 오류를 식별합니다.
-pub fn workspace_entry_limit_error() -> String {
-    format!("a workspace exceeds {MAX_WORKSPACE_ENTRIES} entries; choose a smaller folder")
+/// 호스트와 관리자가 같은 기준으로 검사 시간 초과를 식별합니다.
+pub fn workspace_scan_timeout_error() -> String {
+    format!("workspace scan exceeded {WORKSPACE_SCAN_MINUTES} minutes; retry or select a smaller folder")
 }
 
 /// 명령줄에서 선택한 단일 폴더에도 프로필과 같은 검사를 적용합니다.
@@ -554,6 +556,8 @@ pub(crate) fn scan_workspace_tree(root: &Path) -> Result<()> {
 
 /// 폴더 하나의 전체 트리를 검사하고 다른 승인 폴더와의 물리적 중첩을 차단합니다.
 fn scan_root(root: &Path, other_roots: &[String]) -> Result<()> {
+    let started = Instant::now();
+    let timeout = Duration::from_secs(WORKSPACE_SCAN_MINUTES * 60);
     #[cfg(target_os = "linux")]
     no_nested_mount(root)?;
     #[cfg(unix)]
@@ -562,22 +566,22 @@ fn scan_root(root: &Path, other_roots: &[String]) -> Result<()> {
     let dev = fs::metadata(root).map_err(|e| e.to_string())?.dev();
     let read_dir =
         |dir: &Path| fs::read_dir(dir).map_err(|e| format!("cannot inspect entire workspace: {e}"));
-    // One directory stream per level, rather than buffering a potentially
-    // huge list of full paths on the host. Drop streams immediately on unwind.
-    // 다른 작업 폴더의 크기나 등록 순서가 이 폴더의 한도에 영향을 주지 않게 합니다.
-    let mut count = 0;
+    // 깊이별로 디렉터리 스트림 하나만 유지해 항목 수만큼 경로를 쌓지 않습니다.
     let mut stack = vec![read_dir(root)?];
     while let Some(top) = stack.last_mut() {
-        let Some(entry) = top.next() else {
+        let next = top.next();
+        // 계속 늘어나는 트리도 검사 시간을 넘기면 미검사 항목을 승인하지 않고 중단합니다.
+        if started.elapsed() >= timeout {
+            return Err(workspace_scan_timeout_error());
+        }
+        let Some(entry) = next else {
             stack.pop();
             continue;
         };
-        let path = entry.map_err(|e| e.to_string())?.path();
-        count += 1;
-        if count > MAX_WORKSPACE_ENTRIES {
-            return Err(workspace_entry_limit_error());
-        }
-        let m = fs::symlink_metadata(&path)
+        let entry = entry.map_err(|e| e.to_string())?;
+        // 링크를 따라가지 않으며 Windows에서는 열거 시 받은 메타데이터를 재사용합니다.
+        let m = entry
+            .metadata()
             .map_err(|e| format!("cannot inspect workspace entry: {e}"))?;
         if is_reparse_or_link(&m) {
             // 프로젝트 하위 심볼릭 링크·정션(예: .agents/skills, node_modules/.bin)은
@@ -591,6 +595,7 @@ fn scan_root(root: &Path, other_roots: &[String]) -> Result<()> {
             return Err("workspace contains another mounted filesystem".into());
         }
         if m.is_dir() {
+            let path = entry.path();
             if !other_roots.is_empty() {
                 #[cfg(unix)]
                 let ident = unix_id(&m);
@@ -792,8 +797,7 @@ fn recheck_roots(roots: &[RootGrant]) -> Result<()> {
     }
     Ok(())
 }
-/// Validates saved/native identities, protected paths, disjoint roots, and one
-/// aggregate bounded metadata scan. Never opens a regular file for its content.
+/// 저장된 폴더 식별자와 보호 경로, 중첩 여부를 확인하고 폴더별로 메타데이터만 검사합니다.
 pub fn verify_profile(p: &Profile) -> Result<()> {
     prepare_roots(p).map(drop)
 }

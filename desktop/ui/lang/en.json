@@ -207,7 +207,7 @@
   "mgr.lock_err": "Could not lock manager state. Please restart the app.",
   "mgr.closing": "Blocking access and closing the manager.",
   "mgr.max8": "Up to 8 folders can be registered.",
-  "mgr.entry_limit": "Each workspace can contain up to {0} files and subfolders in total. Select a smaller subfolder.",
+  "mgr.scan_timeout": "The workspace scan did not finish within {0} minutes. Try again or select a smaller subfolder.",
   "mgr.dup_folder": "This folder is already added (including alternate paths to the same location).",
   "mgr.no_alias": "Could not generate a new folder alias.",
   "mgr.bad_alias": "Alias must be 1-32 lowercase letters, digits, or hyphens starting with a letter (no trailing hyphen or reserved words).",

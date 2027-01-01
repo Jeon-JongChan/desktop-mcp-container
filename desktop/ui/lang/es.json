@@ -207,7 +207,7 @@
   "mgr.lock_err": "No se pudo bloquear el estado del administrador. Reinicia la aplicación.",
   "mgr.closing": "Bloqueando acceso y cerrando el administrador.",
   "mgr.max8": "Se pueden registrar hasta 8 carpetas.",
-  "mgr.entry_limit": "Cada carpeta de trabajo admite un máximo de {0} archivos y subcarpetas en total. Selecciona una subcarpeta más pequeña.",
+  "mgr.scan_timeout": "La comprobación de la carpeta de trabajo no terminó en {0} minutos. Inténtalo de nuevo o selecciona una subcarpeta más pequeña.",
   "mgr.dup_folder": "Esta carpeta ya fue agregada.",
   "mgr.no_alias": "No se pudo generar un nuevo alias de carpeta.",
   "mgr.bad_alias": "El alias debe tener 1-32 minúsculas, dígitos o guiones comenzando con letra.",

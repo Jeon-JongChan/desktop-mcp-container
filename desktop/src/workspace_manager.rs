@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use workspace_mcp::host::{
-    folder_guard::{workspace_entry_limit_error, MAX_WORKSPACE_ENTRIES},
+    folder_guard::{workspace_scan_timeout_error, WORKSPACE_SCAN_MINUTES},
     profile_store::{self as profile, Mode, Profile, Workspace, MAX_WORKSPACES},
     sandbox_runner,
 };
@@ -195,14 +195,14 @@ impl Backend for Native {
     fn select(&self, path: &Path) -> Result<(PathBuf, String)> {
         sandbox_runner::verify_folder(path).map_err(|_| scope_err().into())
     }
-    /// 항목 수 초과만 별도로 안내하고 내부 경로를 포함할 수 있는 나머지 오류는 숨깁니다.
+    /// 검사 시간 초과만 별도로 안내하고 내부 경로를 포함할 수 있는 나머지 오류는 숨깁니다.
     fn check(&self, p: &Profile) -> Result<()> {
         if p.workspaces.is_empty() {
             Ok(())
         } else {
             sandbox_runner::verify_profile(p).map_err(|err| {
-                if err == workspace_entry_limit_error() {
-                    language::format_text("mgr.entry_limit", MAX_WORKSPACE_ENTRIES)
+                if err == workspace_scan_timeout_error() {
+                    language::format_text("mgr.scan_timeout", WORKSPACE_SCAN_MINUTES)
                 } else {
                     scope_err().into()
                 }

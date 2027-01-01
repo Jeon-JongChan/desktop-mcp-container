@@ -495,7 +495,8 @@ mod windows_private {
     }
     // The SDK structures are returned by Windows and live as long as their
     // aligned storage. Deny null/unknown ACLs and unknown allow-ACE types.
-    fn current_sid() -> Result<(Vec<usize>, Sid)> {
+    // 프로세스 토큰의 SID 정보(class 1: TokenUser, class 4: TokenOwner)를 조회합니다.
+    fn token_sid(class: u32) -> Result<(Vec<usize>, Sid)> {
         let mut token = null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) } == 0 {
             return Err("cannot verify current Windows user token".into());
@@ -503,22 +504,26 @@ mod windows_private {
         let token = Token(token);
         let mut size = 0u32;
         unsafe {
-            GetTokenInformation(token.0, 1, null_mut(), 0, &mut size);
+            GetTokenInformation(token.0, class, null_mut(), 0, &mut size);
         }
         if !(16..=65536).contains(&size) {
             return Err("invalid Windows token information".into());
         }
         let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
-        if unsafe { GetTokenInformation(token.0, 1, buffer.as_mut_ptr().cast(), size, &mut size) }
-            == 0
+        if unsafe {
+            GetTokenInformation(token.0, class, buffer.as_mut_ptr().cast(), size, &mut size)
+        } == 0
         {
             return Err("cannot inspect Windows user SID".into());
         }
-        let sid = buffer[0] as Sid; // TOKEN_USER starts with SID_AND_ATTRIBUTES.Sid
+        let sid = buffer[0] as Sid; // TOKEN_USER / TOKEN_OWNER 첫 필드가 PSID
         if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
             return Err("invalid Windows user SID".into());
         }
         Ok((buffer, sid))
+    }
+    fn current_sid() -> Result<(Vec<usize>, Sid)> {
+        token_sid(1)
     }
     fn known_sid(kind: u32) -> Result<Vec<usize>> {
         let mut buffer = vec![0usize; 16];
@@ -678,6 +683,8 @@ mod windows_private {
             return Err("ambiguous or multi-linked profile metadata".into());
         }
         let (_user_buf, user) = current_sid()?;
+        // 관리자 권한(elevated) 프로세스에서는 새 디렉터리·파일 소유자가 TokenOwner(BUILTIN\Administrators)로 설정됩니다.
+        let (_owner_buf, default_owner) = token_sid(4)?;
         let mut system = known_sid(22)?; // WinLocalSystemSid
         let mut admins = known_sid(26)?; // WinBuiltinAdministratorsSid
         let mut owner = null_mut();
@@ -696,11 +703,13 @@ mod windows_private {
             )
         };
         let _descriptor = Sd(descriptor);
+        let valid_owner = !owner.is_null()
+            && (unsafe { EqualSid(owner, user) } != 0
+                || unsafe { EqualSid(owner, default_owner) } != 0);
         if rc != 0
-            || owner.is_null()
+            || !valid_owner
             || acl.is_null()
             || unsafe { IsValidAcl(acl) } == 0
-            || unsafe { EqualSid(owner, user) } == 0
         {
             return Err("private profile directory/files need current-user ownership and a restrictive Windows DACL".into());
         }

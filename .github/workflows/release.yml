@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain (musl target)
         uses: dtolnay/rust-toolchain@stable
@@ -78,7 +78,7 @@ jobs:
           ls -lh "$OUT"
 
       - name: Upload wsl-sandbox artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wsl-sandbox
           path: .tools/.build/wsl-sandbox
@@ -91,7 +91,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -104,7 +104,7 @@ jobs:
             desktop -> desktop/target
 
       - name: Download wsl-sandbox artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: wsl-sandbox
           path: .tools/.build/wsl-sandbox
@@ -199,7 +199,7 @@ jobs:
           Write-Host ("Built desktop-workspace-mcp.exe ({0:N2} MB, sha256={1})" -f ($size / 1MB), $sha)
 
       - name: Upload Windows release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-workspace-mcp-windows-x64
           path: dist/
@@ -214,10 +214,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Windows release artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: desktop-workspace-mcp-windows-x64
           path: dist

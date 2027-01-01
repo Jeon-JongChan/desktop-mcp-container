@@ -125,8 +125,8 @@ fn selected_is_not_approved_or_armed_and_confirmation_includes_real_scope() {
     assert!(
         dialog.contains(&path("A").display().to_string())
             && dialog.contains(&path("B").display().to_string())
-            && dialog.contains("읽기 전용")
-            && dialog.contains("읽기/쓰기")
+            && dialog.contains(crate::language::text("mode.ro"))
+            && dialog.contains(crate::language::text("mode.rw"))
     );
     assert!(m.enable_access(0).is_err());
     assert!(m.backend.0.borrow().profile.workspaces.is_empty());
